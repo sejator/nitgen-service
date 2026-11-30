@@ -2,7 +2,7 @@
 ; Build: iscc installer\nitgen-service-gateway.iss
 
 #define AppName "Nitgen Service Gateway"
-#define AppVersion "1.1.0"
+#define AppVersion "1.2.0"
 #define AppPublisher "Nitgen"
 #define AppExeName "NitgenServiceGateway.exe"
 
