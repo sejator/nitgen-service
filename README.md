@@ -1,121 +1,204 @@
-# Nitgen Service Windows
+# Nitgen Service Gateway
 
-- Dokumentasi ini menjelaskan cara menginstal dan menjalankan aplikasi Nitgen Service Webhook sebagai service di Windows menggunakan Python dan NSSM (Non-Sucking Service Manager).
+Aplikasi Windows untuk membaca data fingerprint dari database MDB (Access) dan mengirimkannya ke webhook secara realtime. Dilengkapi GUI dashboard, konfigurasi in-app, monitoring health, dan installer siap pakai.
 
-## 1. Install Python
+## Fitur Utama
 
-- Install python dulu versi 3.10.6:  
-  [https://www.python.org/ftp/python/3.10.6/python-3.10.6-amd64.exe](https://www.python.org/ftp/python/3.10.6/python-3.10.6-amd64.exe)
-- Setelah instalasi selesai, buka command prompt dan jalankan perintah berikut untuk memverifikasi versi python yang terinstal:
+- Polling otomatis database MDB (Access) dengan interval yang bisa diatur
+- Kirim ke webhook dengan signature HMAC-SHA256 + trace-id
+- Antrean retry di SQLite dengan exponential backoff + jitter
+- GUI desktop modern (4 tab: Dashboard, Settings, Database, Query)
+- Query data antrean berdasarkan rentang tanggal + NIP/PIN dengan kirim ulang langsung
+- Export / Import konfigurasi (.env)
+- System tray (sembunyikan/keluarkan aplikasi)
+- Health endpoint HTTP di localhost:8787 (/health, /ready, /metrics Prometheus)
+- Heartbeat Telegram periodik
+- Installer & uninstaller Windows (Inno Setup) + shortcut Start Menu/Desktop
 
-```
-python --version
-```
+## Persyaratan
 
-- Jika versi python yang terinstal sudah sesuai dengan versi yang dibutuhkan, maka akan muncul output seperti ini:
+- Windows 10 / 11 (64-bit)
+- Microsoft Access Database Engine (ODBC driver: Microsoft Access Driver (_.mdb, _.accdb))
+- File database MDB fingerprint yang valid
+- (Opsional) Bot Telegram untuk notifikasi/heartbeat
 
-```
-Python 3.10.6
-```
+## Instalasi Cepat
 
-- Jika tidak menampilkan versi Python yang diinstall, maka PATH belum ditambahkan dengan benar. Untuk menambahkan PATH di Windows, ikuti langkah-langkah berikut.
+1. Salin file `NitgenServiceGateway-Setup.exe`
+2. Klik dua kali untuk menjalankan installer
+3. Ikuti wizard:
+   - Folder instalasi (default: `C:\Program Files\Nitgen Service Gateway`)
+   - Centang **Buat ikon di Desktop** (opsional)
+   - Centang **Jalankan otomatis saat Windows login** (opsional)
+4. Klik Install, lalu Finish
 
-## 2. Menambahkan Python ke PATH
+Setelah terinstall, ikon aplikasi muncul di Start Menu dengan nama **Nitgen Service Gateway** dan bisa dicari dari pencarian Windows.
 
-1. **Buka System Properties:**
+### Instalasi Diam-diam (Massal)
 
-   - Tekan `Windows + X` pada keyboard dan pilih **System**.
-
-   - Pada jendela System, klik **Advanced system settings** di sisi kiri.
-
-2. **Masuk ke Environment Variables:**
-
-   - Di jendela System Properties, klik tombol **Environment Variables** yang ada di bagian bawah.
-
-3. **Cari Path di Environment Variables:**
-
-   - Pada bagian **System variables**, cari dan pilih variabel yang bernama `Path`, lalu klik **Edit**.
-
-4. **Tambahkan Path Python:**
-
-   - Di jendela Edit Environment Variables, klik **New** dan tambahkan dua path berikut (pastikan untuk mengganti `C:\Python10` dengan direktori tempat Python terinstal jika berbeda):
-
-   - `C:\Python10\` (atau direktori Python yang sesuai)
-
-5. **Simpan Perubahan:**
-
-   - Klik **OK** di semua jendela yang terbuka untuk menyimpan perubahan.
-   - Setelah itu Verifikasi versi python yang terinstal seperti cara sebelumnya.
-
-## 3. Install NSSM
-
-- NSSM digunakan untuk menjalankan aplikasi Python sebagai service di Windows. Ikuti langkah-langkah berikut untuk menginstal NSSM:
-
-1. Download NSSM dari situs resminya:  
-   [https://nssm.cc/](https://nssm.cc/)
-
-2. Pilih versi yang sesuai dengan sistem operasi kamu (32-bit atau 64-bit).
-
-3. Ekstrak file ZIP yang diunduh ke folder yang diinginkan, misalnya `C:\nssm`.
-
-4. Tambahkan folder `nssm` ke dalam Path environment variable untuk mempermudah penggunaan.
-
-## 4. Install Project Nitgen Service
-
-1. Buat Virtual Environment di dalam folder `nitgen-service`
+Jalankan dari Command Prompt (Administrator):
 
 ```
+NitgenServiceGateway-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+## Konfigurasi Awal
+
+Setelah aplikasi berjalan, buka jendela GUI dan masuk ke tab **Settings**. Semua nilai tersimpan di `C:\ProgramData\NitgenServiceGateway\.env`.
+
+### Umum
+
+- **Debug**: True/False
+
+### Webhook
+
+- **Webhook URLs**: satu atau lebih URL dipisahkan koma
+- **Secret key HMAC**: kunci signature payload
+
+### Telegram
+
+- **Telegram bot token**: dari @BotFather
+- **Telegram chat id**: ID chat/grup tujuan
+
+### Database MDB
+
+- **Path folder MDB**: contoh `E:/Program_Files_2024/Access Manager/DB/`
+- **Nama file MDB**: contoh `NITGENDATABASE.mdb`
+- **Password MDB**: password file Access (jika ada)
+
+### Polling
+
+- **Interval poll (detik)**: default 20
+- **Interval retry (detik)**: default 60
+- **Max retry per item**: default 3
+- **Backoff base / max**: default 15 / 3600 detik
+
+### Health
+
+- **Health host**: default 127.0.0.1
+- **Health port**: default 8787
+- **Stale threshold**: default 120 detik
+- **Ambang error beruntun**: default 3
+
+### Heartbeat
+
+- **Heartbeat Telegram (detik)**: default 1800 (30 menit). Isi 0 untuk nonaktif.
+
+Klik **Simpan**, lalu restart aplikasi agar konfigurasi baru berlaku.
+
+## Menggunakan Aplikasi
+
+### Tab Dashboard
+
+Menampilkan status live:
+
+- State poller: SEHAT, IDLE, BERJALAN, STARTING, MACET, SHUTDOWN
+- Metrik: uptime, poll terakhir, data terakhir, total poll/rows, durasi, kirim OK/Gagal, retry OK/Gagal, antrean
+- Banner error muncul otomatis bila ada error terakhir
+- Tombol: Refresh, Log, Folder Data, Sembunyikan, Keluar
+
+### Tab Settings
+
+Edit semua variabel .env tanpa perlu buka file manual. Field sensitif (SECRET_KEY, token, password) ditampilkan sebagai bintang.
+
+### Tab Database
+
+Melihat 200 baris terbaru dari tabel logs (antrean retry) di SQLite: ID, Timestamp, Retry, Next Attempt, Webhook URL, Trace. Tombol Buka File DB membuka file .db di SQLite browser default.
+
+### System Tray
+
+Klik ikon di notification area:
+
+- Tampilkan Aplikasi - buka jendela GUI
+- Buka Folder Data - buka C:\ProgramData\NitgenServiceGateway
+- Buka Log - buka error.log
+- Keluar - shutdown aplikasi
+
+### Endpoint HTTP
+
+```
+GET http://localhost:8787/health    # 200 sehat / 503 macet
+GET http://localhost:8787/ready     # 200 selalu
+GET http://localhost:8787/metrics   # format Prometheus
+```
+
+## Lokasi File Data
+
+```
+C:\ProgramData\NitgenServiceGateway\
+  .env              (konfigurasi)
+  finger_log.db     (SQLite antrean retry)
+  timestamp.txt     (watermark polling)
+  error.log         (log error, mode produksi)
+```
+
+## Uninstall
+
+Tiga cara setara:
+
+1. Start Menu -> Uninstall Nitgen Service Gateway
+2. Settings -> Apps -> Nitgen Service Gateway -> Uninstall
+3. Control Panel -> Programs and Features
+
+Uninstaller otomatis mematikan proses, menghapus folder instalasi, shortcut, data di ProgramData, dan entri autostart.
+
+Uninstall diam-diam:
+
+```
+"C:\Program Files\Nitgen Service Gateway\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES
+```
+
+## Menjalankan dari Source (Developer)
+
+```
+git clone <repo> nitgen-service
+cd nitgen-service
 python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
 ```
 
-2. **Install Package**
-
-Setelah virtual environment dibuat, install package yang diperlukan dengan perintah berikut:
+Mode headless (tanpa GUI, cocok untuk server):
 
 ```
-/path/to/.venv/bin/pip install -r requirements.txt
+set NITGEN_NO_TRAY=1
+python main.py
 ```
 
-## 5. Install Nitgen Service menggunakan NSSM
+## Build Ulang Exe & Installer
 
-1.  **Buka Command Prompt (CMD) sebagai Administrator**
+```
+pip install pyinstaller pystray
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name NitgenServiceGateway --icon assets/icon.ico --hidden-import=pyodbc --hidden-import=dotenv --hidden-import=pystray --collect-submodules=pyodbc --add-data "assets;assets" main.py
 
-- Tekan tombol Windows dan ketik `cmd`, lalu pilih "Run as Administrator" untuk membuka Command Prompt dengan hak akses Administrator.
+"C:\Users\<user>\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer\nitgen-service-webhook.iss
+```
 
-2.  **Install Service dengan NSSM**
+Hasil: `dist/NitgenServiceGateway.exe` dan `dist/NitgenServiceGateway-Setup.exe`.
 
-- Di Command Prompt, navigasikan ke folder tempat Anda mengekstrak NSSM (misalnya: `cd C:\path\to\nssm`).
-- Jalankan perintah berikut untuk menginstall service:
-  ```bash
-  nssm install NitgenServiceWebhook
-  ```
-- Setelah menjalankan perintah di atas, jendela konfigurasi NSSM akan muncul.
+## Troubleshooting
 
-3.  **Konfigurasi NSSM**
+### State MACET, error ODBC "is not a valid path"
 
-- **Path**: Klik "Browse" dan pilih executable Python Anda, misalnya `C:\Python9\python.exe`.
-- **Arguments**: Di kolom ini, masukkan path lengkap ke skrip Python Anda (misalnya: `C:\path\to\your\main.py`).
-- **Startup directory**: Di sini, masukkan direktori di mana skrip Python Anda berada (misalnya: `C:\path\to\your`).
+Path atau nama file MDB salah. Buka tab Settings, perbaiki **Path folder MDB** dan **Nama file MDB**, klik Simpan, lalu restart aplikasi.
 
-4.  **Pengaturan Lainnya di NSSM**
+### Tidak muncul jendela GUI saat klik aplikasi
 
-- Klik pada tab **I/O** dan pastikan untuk mengarahkan log ke file tertentu jika Anda ingin menangkap output dan error dari service.
-- Klik **Install Service** setelah semua pengaturan selesai.
+Cek di system tray (pojok kanan bawah), mungkin aplikasi sedang disembunyikan. Klik kanan ikon -> Tampilkan Aplikasi.
 
-5.  **Konfigurasi Agar Service Start Otomatis**
+### Telegram error 429 Too Many Requests
 
-- Setelah service terinstall, buka **Services** di Windows dengan mengetik `services.msc` di Start menu.
-- Temukan service yang baru saja Anda buat dengan nama **NitgenServiceWebhook**.
-- Klik kanan pada service tersebut, pilih **Properties**, dan atur **Startup type** menjadi **Automatic** agar service berjalan otomatis saat startup.
+Bot Telegram kena rate limit. Tunggu beberapa menit atau perbesar HEARTBEAT_INTERVAL di tab Settings.
 
-6.  **Start Service**
+### /health mengembalikan 503
 
-- Klik kanan pada service tersebut dan pilih **Start** untuk menjalankan service.
+Poller macet: error beruntun melewati ambang, atau poll tidak selesai melewati stale threshold. Cek error terakhir di tab Dashboard.
 
-7.  **Verifikasi Service Berjalan**
+### Port 8787 sudah dipakai
 
-- Untuk memastikan service berjalan dengan baik, Anda dapat memeriksa di **Task Manager** atau menggunakan perintah berikut di Command Prompt:
-  ```bash
-  sc qc NitgenServiceWebhook
-  ```
-- Jika service berjalan dengan benar, Anda akan melihat informasi terkait status dan konfigurasi service.
+Ubah HEALTH_PORT di tab Settings (mis. 18091), Simpan, restart aplikasi.
+
+## Lisensi
+
+Internal use.

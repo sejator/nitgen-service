@@ -1,21 +1,59 @@
 import os
 from dotenv import load_dotenv
 
+from src.paths import app_data_dir
+
+_env_programdata = os.path.join(app_data_dir(), ".env")
+if os.path.exists(_env_programdata):
+    load_dotenv(_env_programdata, override=True)
+
 # Load environment variables
 load_dotenv()
 
-DEBUG = os.getenv("DEBUG", "False").lower() == "true"
+def _get_str(name: str, default: str = "") -> str:
+    """Ambil string env; nilai kosong/spasi dianggap tidak diisi."""
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+DEBUG = _get_str("DEBUG", "False").lower() == "true"
 # Webhook and Telegram configurations
-WEBHOOK_URLS = (
-    os.getenv("WEBHOOK_URLS", "").split(",") if os.getenv("WEBHOOK_URLS") else []
-)
-SECRET_KEY = os.getenv("SECRET_KEY")
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+_webhook_raw = _get_str("WEBHOOK_URLS")
+WEBHOOK_URLS = [u.strip() for u in _webhook_raw.split(",") if u.strip()]
+SECRET_KEY = _get_str("SECRET_KEY")
+TELEGRAM_TOKEN = _get_str("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = _get_str("TELEGRAM_CHAT_ID")
 
 # Database configurations
-DATABASE_SQLITE = os.path.join("db", "finger_log.db")
-MDB_PATH = os.getenv("MDB_PATH", "")
-MDB_FILE = os.path.join(MDB_PATH, os.getenv("MDB_FILE", ""))
-MDB_PASS = os.getenv("MDB_PASS")
-MAX_RETRY = os.getenv("MAX_RETRY", 3)
+DATA_DIR = app_data_dir()
+DATABASE_SQLITE = os.path.join(DATA_DIR, "finger_log.db")
+MDB_PATH = _get_str("MDB_PATH")
+MDB_FILE = os.path.join(MDB_PATH, _get_str("MDB_FILE"))
+MDB_PASS = _get_str("MDB_PASS")
+def _get_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_RETRY = _get_int("MAX_RETRY", 3)
+POLL_INTERVAL = _get_int("POLL_INTERVAL", 20)
+RETRY_INTERVAL = _get_int("RETRY_INTERVAL", 60)
+
+# Health HTTP endpoint
+HEALTH_HOST = _get_str("HEALTH_HOST", "127.0.0.1")
+HEALTH_PORT = _get_int("HEALTH_PORT", 8787)
+HEALTH_STALE_SECONDS = _get_int("HEALTH_STALE_SECONDS", 120)
+# Poll dianggap 'stuck' bila error beruntun >= ambang ini
+HEALTH_ERROR_THRESHOLD = _get_int("HEALTH_ERROR_THRESHOLD", 3)
+
+# Heartbeat Telegram periodik (detik); 0 = nonaktif
+HEARTBEAT_INTERVAL = _get_int("HEARTBEAT_INTERVAL", 1800)
+
+# Retry backoff (exponential): delay = min(BACKOFF_MAX, BACKOFF_BASE * 2^(n-1))
+BACKOFF_BASE = _get_int("BACKOFF_BASE", 15)
+BACKOFF_MAX = _get_int("BACKOFF_MAX", 3600)

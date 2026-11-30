@@ -2,11 +2,13 @@ import os
 from datetime import datetime
 import logging
 
+from src.paths import app_data_dir
+
 logger = logging.getLogger(__name__)
 
 
 class TimestampManager:
-    TIMESTAMP_FILE = "timestamp.txt"
+    TIMESTAMP_FILE = os.path.join(app_data_dir(), "timestamp.txt")
 
     @staticmethod
     def write_last_timestamp(timestamp: datetime):

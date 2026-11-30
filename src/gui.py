@@ -1,0 +1,1051 @@
+"""Tkinter GUI modern untuk Nitgen Service Gateway."""
+
+from __future__ import annotations
+
+import datetime as _dt
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from src.config import DATABASE_SQLITE, HEALTH_PORT
+from src.health import HealthMonitor
+from src.paths import APP_NAME, app_data_dir, resource_path
+from src.settings import ENV_FIELDS, export_env, import_env, read_env, write_env
+from src.webhook import WebhookSender
+from src.finger_db import FingerDB
+from src.gui_finger import FingerTabMixin
+
+try:
+    from tkcalendar import DateEntry
+except Exception:  # pragma: no cover
+    DateEntry = None
+
+logger = logging.getLogger(__name__)
+
+PATH_KEYS = {"MDB_PATH"}
+
+
+def _hex_to_rgb(h: str):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb_to_hex(rgb) -> str:
+    return "#%02x%02x%02x" % tuple(int(max(0, min(255, v))) for v in rgb)
+
+
+def _blend(c1: str, c2: str, t: float) -> str:
+    a = _hex_to_rgb(c1)
+    b = _hex_to_rgb(c2)
+    t = max(0.0, min(1.0, t))
+    return _rgb_to_hex(tuple(a[i] + (b[i] - a[i]) * t for i in range(3)))
+
+
+def _norm_dt(value: str, is_start: bool) -> str:
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if len(v) == 10 and v[4] == "-" and v[7] == "-":
+        return v + (" 00:00:00" if is_start else " 23:59:59")
+    if len(v) == 16 and v[10] in (" ", "T"):
+        v = v.replace("T", " ")
+        return v + (":00" if is_start else ":59")
+    if len(v) == 19 and v[10] == "T":
+        return v.replace("T", " ")
+    return v
+
+from src import theme
+
+_palette = theme.DARK_PALETTE
+BG = _palette["bg"]
+CARD = _palette["card"]
+CARD2 = _palette["card2"]
+BORDER = _palette["border"]
+FG = _palette["fg"]
+DIM = _palette["dim"]
+ACCENT = _palette["accent"]
+ACCENT_HOVER = _palette["accent_hover"]
+OK = _palette["ok"]
+WARN = _palette["warn"]
+ERR = _palette["err"]
+INFO = _palette["info"]
+
+
+def _apply_palette(palette):
+    global _palette, BG, CARD, CARD2, BORDER, FG, DIM, ACCENT, ACCENT_HOVER
+    global OK, WARN, ERR, INFO
+    _palette = palette
+    theme.set_palette(palette)
+    BG = palette["bg"]
+    CARD = palette["card"]
+    CARD2 = palette["card2"]
+    BORDER = palette["border"]
+    FG = palette["fg"]
+    DIM = palette["dim"]
+    ACCENT = palette["accent"]
+    ACCENT_HOVER = palette["accent_hover"]
+    OK = palette["ok"]
+    WARN = palette["warn"]
+    ERR = palette["err"]
+    INFO = palette["info"]
+
+
+STATE_MAP = {
+    "ok": (OK, "SEHAT"),
+    "idle": (OK, "IDLE - tidak ada data baru"),
+    "running": (INFO, "POLL BERJALAN"),
+    "starting": (WARN, "STARTING"),
+    "stuck": (ERR, "MACET - butuh perhatian"),
+    "stopping": (DIM, "SHUTDOWN"),
+}
+
+
+def _fmt_age(seconds) -> str:
+    if seconds is None:
+        return "-"
+    s = int(seconds)
+    if s < 60:
+        return str(s) + " detik"
+    if s < 3600:
+        return str(s // 60) + "m " + str(s % 60) + "s"
+    return str(s // 3600) + "j " + str((s % 3600) // 60) + "m"
+
+
+class AppWindow(FingerTabMixin):
+    def __init__(self, on_quit):
+        self._on_quit = on_quit
+        self._theme_pref = theme.get_pref()
+        _apply_palette(theme.resolve(self._theme_pref))
+        self.root = tk.Tk()
+        self.root.title(APP_NAME)
+        self.root.geometry("1040x780")
+        self.root.minsize(920, 660)
+        self.root.configure(bg=BG)
+        icon = resource_path("assets", "icon.ico")
+        if os.path.exists(icon):
+            try:
+                self.root.iconbitmap(icon)
+            except Exception:
+                logger.debug("iconbitmap gagal", exc_info=True)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        # port yang sedang benar-benar dipakai proses ini (untuk restart)
+        self._running_port = HEALTH_PORT
+        self._vars: dict[str, tk.StringVar] = {}
+        self._env_vars = {}
+        self._last_state = None
+        self._header = None
+        self._body = None
+        self._style()
+        self._build()
+        self._tick()
+
+    def _style(self):
+        s = ttk.Style()
+        try:
+            s.theme_use("clam")
+        except Exception:
+            pass
+        s.configure("Bg.TFrame", background=BG)
+        s.configure("Card.TFrame", background=CARD)
+        s.configure("Card2.TFrame", background=CARD2)
+        s.configure("H1.TLabel", background=BG, foreground=FG, font=("Segoe UI", 20, "bold"))
+        s.configure("Sub.TLabel", background=BG, foreground=DIM, font=("Segoe UI", 9))
+        s.configure("CardLabel.TLabel", background=CARD, foreground=DIM, font=("Segoe UI Semibold", 9))
+        s.configure("CardValue.TLabel", background=CARD, foreground=FG, font=("Segoe UI", 13, "bold"))
+        s.configure("StateTitle.TLabel", background=CARD, foreground=FG, font=("Segoe UI", 16, "bold"))
+        s.configure("StateSub.TLabel", background=CARD, foreground=DIM, font=("Segoe UI", 9))
+        s.configure("Action.TButton", background=CARD2, foreground=FG, borderwidth=0, focusthickness=0, font=("Segoe UI", 10), padding=(14, 8))
+        s.map("Action.TButton", background=[("active", BORDER)], foreground=[("active", FG)])
+        s.configure("Primary.TButton", background=ACCENT, foreground="#ffffff", borderwidth=0, font=("Segoe UI Semibold", 10), padding=(16, 9))
+        s.map("Primary.TButton", background=[("active", ACCENT_HOVER)])
+        s.configure("Danger.TButton", background=CARD2, foreground="#fca5a5", borderwidth=0, font=("Segoe UI", 10), padding=(14, 8))
+        s.map("Danger.TButton", background=[("active", "#7f1d1d")], foreground=[("active", "#ffffff")])
+        # Labels untuk tab Settings
+        s.configure("Group.TLabel", background=BG, foreground=ACCENT, font=("Segoe UI Semibold", 10))
+        s.configure("FieldLabel.TLabel", background=BG, foreground=DIM, font=("Segoe UI", 9))
+        # Entry
+        s.configure("TEntry", fieldbackground=CARD2, foreground=FG, background=CARD2,
+                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                    insertcolor=FG, borderwidth=1, padding=(8, 6))
+        s.map("TEntry",
+              fieldbackground=[("focus", CARD), ("!focus", CARD2)],
+              bordercolor=[("focus", ACCENT), ("!focus", BORDER)])
+        # Notebook
+        s.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 4, 0, 0))
+        s.configure("TNotebook.Tab", background=CARD2, foreground=DIM,
+                    padding=(20, 10), borderwidth=0, font=("Segoe UI Semibold", 10))
+        s.map("TNotebook.Tab",
+              background=[("selected", CARD), ("active", BORDER)],
+              foreground=[("selected", ACCENT), ("active", FG)])
+        # Treeview (tab Database)
+        s.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=FG,
+                    borderwidth=0, rowheight=26, font=("Segoe UI", 9))
+        s.configure("Treeview.Heading", background=CARD2, foreground=FG, borderwidth=0,
+                    font=("Segoe UI Semibold", 9), padding=(6, 6))
+        s.map("Treeview.Heading", background=[("active", BORDER)])
+        s.map("Treeview",
+              background=[("selected", ACCENT)],
+              foreground=[("selected", "#ffffff")])
+        # Scrollbar
+        s.configure("Vertical.TScrollbar", background=CARD2, troughcolor=BG,
+                    bordercolor=BG, arrowcolor=DIM, borderwidth=0)
+        s.map("Vertical.TScrollbar", background=[("active", BORDER)])
+
+    def _card(self, parent, title, key, r, c):
+        f = ttk.Frame(parent, style="Card.TFrame", padding=(16, 12))
+        f.grid(row=r, column=c, sticky="nsew", padx=6, pady=6)
+        ttk.Label(f, text=title, style="CardLabel.TLabel").pack(anchor="w")
+        v = tk.StringVar(value="-")
+        self._vars[key] = v
+        ttk.Label(f, textvariable=v, style="CardValue.TLabel").pack(anchor="w", pady=(6, 0))
+
+    def _build(self):
+        self._header = ttk.Frame(self.root, style="Bg.TFrame", padding=(24, 20, 24, 8))
+        self._header.pack(fill="x")
+        ttk.Label(self._header, text=APP_NAME, style="H1.TLabel").pack(anchor="w")
+        self._sub_head = tk.Label(
+            self._header,
+            text=self._subtitle_text(),
+            bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w",
+        )
+        self._sub_head.pack(anchor="w", pady=(4, 0))
+        self._theme_seg = tk.Frame(self._header, bg=CARD2, highlightthickness=1,
+                                   highlightbackground=BORDER)
+        self._theme_seg.place(relx=1.0, x=-4, rely=0.0, anchor="ne")
+        self._theme_btns = {}
+        for key, label in (("system", "System"), ("dark", "Dark"), ("light", "Light")):
+            b = tk.Label(
+                self._theme_seg, text=label, bg=CARD2, fg=DIM,
+                font=("Segoe UI Semibold", 9), padx=12, pady=5, cursor="hand2",
+            )
+            b.pack(side="left")
+            b.bind("<Button-1>", lambda e, k=key: self._set_theme(k))
+            self._theme_btns[key] = b
+        self._refresh_theme_buttons()
+        self._body = tk.Frame(self.root, bg=BG)
+        self._body.pack(fill="both", expand=True)
+        self._build_body()
+
+    def _build_body(self):
+        nav = ttk.Frame(self._body, style="Bg.TFrame", padding=(16, 4, 16, 0))
+        nav.pack(fill="x")
+        self._nav_bar = tk.Frame(nav, bg=CARD2, bd=0, highlightthickness=1,
+                                 highlightbackground=BORDER)
+        self._nav_bar.pack(fill="x")
+        self._nav_btns = {}
+        self._nav_underline = tk.Frame(self._nav_bar, bg=ACCENT, height=3)
+        self._content = ttk.Frame(self._body, style="Bg.TFrame")
+        self._content.pack(fill="both", expand=True, padx=16, pady=(0, 0))
+        self._tab_dash = ttk.Frame(self._content, style="Bg.TFrame")
+        self._tab_set = ttk.Frame(self._content, style="Bg.TFrame")
+        self._tab_db = ttk.Frame(self._content, style="Bg.TFrame")
+        self._tab_query = ttk.Frame(self._content, style="Bg.TFrame")
+        self._tab_finger = ttk.Frame(self._content, style="Bg.TFrame")
+        tabs = [
+            ("dash", "Dashboard", self._tab_dash),
+            ("set", "Settings", self._tab_set),
+            ("db", "Database", self._tab_db),
+            ("query", "Query", self._tab_query),
+            ("finger", "Finger", self._tab_finger),
+        ]
+        for key, label, frame in tabs:
+            btn = tk.Label(
+                self._nav_bar, text=label, bg=CARD2, fg=DIM,
+                font=("Segoe UI Semibold", 10), padx=20, pady=12, cursor="hand2",
+            )
+            btn.pack(side="left")
+            btn.bind("<Button-1>", lambda e, k=key: self._show_tab(k))
+            btn.bind("<Enter>", lambda e, b=btn: self._nav_hover(b, True))
+            btn.bind("<Leave>", lambda e, b=btn: self._nav_hover(b, False))
+            self._nav_btns[key] = (btn, frame)
+        self._build_dashboard(self._tab_dash)
+        self._build_settings(self._tab_set)
+        self._build_database(self._tab_db)
+        self._build_query(self._tab_query)
+        self._build_finger(self._tab_finger)
+        self._active_tab = None
+        self._show_tab("dash")
+
+    def _subtitle_text(self) -> str:
+        """Teks subjudul: port aktif & port target (bila berbeda)."""
+        running = self._running_port
+        try:
+            target = int(read_env().get("HEALTH_PORT") or running)
+        except (TypeError, ValueError):
+            target = running
+        base = "localhost:" + str(running)
+        if target != running:
+            base += "  (tersimpan: " + str(target) + " - restart untuk menerapkan)"
+        return base + "   .   Data: " + app_data_dir()
+
+    def _refresh_theme_buttons(self):
+        pref = self._theme_pref
+        for k, b in getattr(self, "_theme_btns", {}).items():
+            if k == pref:
+                b.configure(bg=ACCENT, fg="#ffffff")
+            else:
+                b.configure(bg=CARD2, fg=DIM)
+
+    def _set_theme(self, pref):
+        if pref not in ("system", "dark", "light"):
+            return
+        self._theme_pref = pref
+        _apply_palette(theme.resolve(pref))
+        self.root.configure(bg=BG)
+        self._style()
+        # header refresh
+        try:
+            self._header.configure(style="Bg.TFrame")
+            self._sub_head.configure(bg=BG, fg=DIM)
+            self._theme_seg.configure(bg=CARD2, highlightbackground=BORDER)
+        except Exception:
+            pass
+        self._refresh_theme_buttons()
+        # rebuild body
+        active = self._active_tab or "dash"
+        try:
+            self._body.destroy()
+        except Exception:
+            pass
+        self._body = tk.Frame(self.root, bg=BG)
+        self._body.pack(fill="both", expand=True)
+        self._build_body()
+        self._show_tab(active)
+        # simpan preferensi ke .env
+        try:
+            cur = read_env()
+            cur["UI_THEME"] = pref
+            write_env(cur)
+        except Exception:
+            logger.debug("gagal simpan UI_THEME", exc_info=True)
+
+    def _build_dashboard(self, parent):
+        sw = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
+        sw.pack(fill="x")
+        status = ttk.Frame(sw, style="Card.TFrame", padding=(20, 16))
+        status.pack(fill="x")
+        self._dot = tk.Label(
+            status, text="\u25cf", bg=CARD, fg=DIM, font=("Segoe UI", 30)
+        )
+        self._dot.pack(side="left", padx=(0, 16))
+        box = ttk.Frame(status, style="Card.TFrame")
+        box.pack(side="left", fill="x", expand=True)
+        self._state = tk.Label(
+            box, text="memuat...", bg=CARD, fg=FG,
+            font=("Segoe UI", 16, "bold"), anchor="w",
+        )
+        self._state.pack(anchor="w", fill="x")
+        self._sub = ttk.Label(box, text="-", style="StateSub.TLabel")
+        self._sub.pack(anchor="w", pady=(4, 0))
+        mid = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 2))
+        mid.pack(fill="both", expand=True)
+        for i in range(3):
+            mid.columnconfigure(i, weight=1)
+        self._card(mid, "UPTIME", "uptime", 0, 0)
+        self._card(mid, "POLL TERAKHIR", "last_poll", 0, 1)
+        self._card(mid, "DATA TERAKHIR", "last_row", 0, 2)
+        self._card(mid, "TOTAL POLL", "polls", 1, 0)
+        self._card(mid, "TOTAL ROWS", "rows", 1, 1)
+        self._card(mid, "DURASI POLL", "duration", 1, 2)
+        self._card(mid, "KIRIM OK/GAGAL", "sent", 2, 0)
+        self._card(mid, "RETRY OK/GAGAL", "retry", 2, 1)
+        self._card(mid, "ANTREAN", "queue", 2, 2)
+
+        self._err = tk.StringVar(value="")
+        self._err_lbl = tk.Label(
+            parent, textvariable=self._err, bg="#7f1d1d", fg="#fecaca",
+            anchor="w", justify="left", wraplength=840,
+            font=("Segoe UI", 9), padx=12, pady=6,
+        )
+
+        bar = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 12, 4, 6))
+        bar.pack(fill="x", side="bottom")
+        ttk.Button(bar, text="Refresh", style="Primary.TButton",
+                   command=self._refresh).pack(side="left")
+        ttk.Button(bar, text="Log", style="Action.TButton",
+                   command=self._open_log).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Folder Data", style="Action.TButton",
+                   command=self._open_folder).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Keluar", style="Danger.TButton",
+                   command=self.quit).pack(side="right")
+        ttk.Button(bar, text="Sembunyikan", style="Action.TButton",
+                   command=self.hide).pack(side="right", padx=(0, 8))
+
+    def _build_settings(self, parent):
+        outer = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
+        scroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, style="Bg.TFrame")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw", tags="inner")
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig("inner", width=e.width))
+        cur = read_env()
+        grid = ttk.Frame(inner, style="Bg.TFrame", padding=(4, 0))
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure(1, weight=1)
+        row = 0
+        last_group = None
+        for key, label, kind, secret, group in ENV_FIELDS:
+            if group != last_group:
+                ttk.Label(grid, text=group.upper(), style="Group.TLabel").grid(
+                    row=row, column=0, columnspan=2, sticky="w", pady=(12, 4), padx=4)
+                row += 1
+                last_group = group
+            ttk.Label(grid, text=label, style="FieldLabel.TLabel").grid(
+                row=row, column=0, sticky="w", padx=4, pady=3)
+            var = tk.StringVar(value=cur.get(key, ""))
+            self._env_vars[key] = (var, kind, secret)
+            cell = ttk.Frame(grid, style="Bg.TFrame")
+            cell.grid(row=row, column=1, sticky="ew", padx=4, pady=3)
+            cell.columnconfigure(0, weight=1)
+            entry = ttk.Entry(cell, textvariable=var, show="*" if secret else "")
+            entry.grid(row=0, column=0, sticky="ew")
+            if key in PATH_KEYS:
+                ttk.Button(cell, text="Pilih...", style="Action.TButton",
+                           command=lambda v=var: self._pick_folder(v)).grid(
+                    row=0, column=1, padx=(8, 0))
+            row += 1
+        bar = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 12, 4, 6))
+        bar.pack(fill="x", side="bottom")
+        ttk.Button(bar, text="Simpan", style="Primary.TButton", command=self._save_env).pack(side="left")
+        ttk.Button(bar, text="Muat Ulang", style="Action.TButton", command=self._reload_env).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Export...", style="Action.TButton", command=self._export_env).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Import...", style="Action.TButton", command=self._import_env).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Restart Aplikasi", style="Danger.TButton", command=self._restart_app).pack(side="right")
+        ttk.Label(bar, text="Perubahan konfigurasi butuh restart.", style="Sub.TLabel").pack(side="left", padx=(12, 0))
+
+    def _pick_folder(self, var):
+        initial = var.get().strip()
+        if initial and not os.path.isdir(initial):
+            initial = os.path.dirname(initial) if os.path.dirname(initial) else ""
+        path = filedialog.askdirectory(
+            title="Pilih folder",
+            initialdir=initial if initial and os.path.isdir(initial) else None,
+            mustexist=True,
+        )
+        if path:
+            # normalisasi ke format Windows
+            path = os.path.normpath(path).replace("\\", "/") + "/"
+            var.set(path)
+
+    def _export_env(self):
+        path = filedialog.asksaveasfilename(
+            title="Export konfigurasi",
+            defaultextension=".env",
+            initialfile="nitgen-gateway.env",
+            filetypes=[("Env file", "*.env"), ("Semua file", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            # simpan dulu isi form ke .env aktif
+            self._save_env(silent=True)
+            out = export_env(path)
+            messagebox.showinfo("Export selesai", "Konfigurasi diekspor ke:\n" + out)
+        except Exception as e:
+            messagebox.showerror("Export gagal", str(e))
+
+    def _import_env(self):
+        path = filedialog.askopenfilename(
+            title="Import konfigurasi",
+            filetypes=[("Env file", "*.env *.txt"), ("Semua file", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            imported = import_env(path)
+        except Exception as e:
+            messagebox.showerror("Import gagal", str(e))
+            return
+        self._reload_env()
+        if not imported:
+            messagebox.showwarning("Import", "Tidak ada key yang dikenali di file tersebut.")
+            return
+        if messagebox.askyesno(
+            "Import selesai",
+            f"{len(imported)} konfigurasi diimpor.\n\n"
+            "Restart aplikasi sekarang untuk menerapkan perubahan?",
+        ):
+            self._restart_app()
+            return
+        messagebox.showinfo(
+            "Import selesai",
+            "Konfigurasi diimpor. Restart aplikasi secara manual untuk menerapkan.",
+        )
+
+    def _reload_env(self):
+        cur = read_env()
+        for key, (var, kind, secret) in self._env_vars.items():
+            var.set(cur.get(key, ""))
+
+    @staticmethod
+    def _validate_port(raw) -> str | None:
+        """Validasi HEALTH_PORT; return pesan error atau None bila valid."""
+        v = (raw or "").strip()
+        if not v:
+            return None  # kosong -> pakai default
+        try:
+            port = int(v)
+        except (TypeError, ValueError):
+            return "Health port harus berupa angka."
+        if not (1 <= port <= 65535):
+            return "Health port harus di rentang 1 - 65535."
+        return None
+
+    def _save_env(self, silent=False):
+        values = {}
+        for key, (var, kind, secret) in self._env_vars.items():
+            values[key] = var.get()
+        if "HEALTH_PORT" in values:
+            err = self._validate_port(values["HEALTH_PORT"])
+            if err:
+                if not silent:
+                    messagebox.showerror("Health port tidak valid", err)
+                return None
+        try:
+            path = write_env(values)
+        except Exception as e:
+            if not silent:
+                messagebox.showerror("Gagal menyimpan", str(e))
+            return None
+        if not silent:
+            # refresh subjudul agar port target langsung terlihat
+            try:
+                self._sub_head.configure(text=self._subtitle_text())
+            except Exception:
+                pass
+            msg = "Konfigurasi disimpan ke:\n" + path
+            try:
+                target = int(values.get("HEALTH_PORT") or self._running_port)
+            except (TypeError, ValueError):
+                target = self._running_port
+            if target != self._running_port:
+                msg += (
+                    "\n\nHealth port berubah: " + str(self._running_port)
+                    + " -> " + str(target) + "."
+                )
+            if messagebox.askyesno(
+                "Tersimpan",
+                msg + "\n\nRestart aplikasi sekarang untuk menerapkan perubahan?",
+            ):
+                self._restart_app()
+        return path
+
+    def _restart_app(self):
+        """Restart proses aplikasi: hentikan semua service lalu spawn ulang."""
+        if not messagebox.askyesno(
+            "Restart Aplikasi",
+            "Aplikasi akan ditutup dan dijalankan ulang.\n"
+            "Semua service (poller, webhook, health, heartbeat) akan restart.\n\nLanjutkan?",
+        ):
+            return
+        try:
+            exe = sys.executable
+            if getattr(sys, "frozen", False):
+                target = f'"{exe}"'
+            else:
+                # mode source: pakai main.py di folder proyek, bukan sys.argv[0]
+                base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                script = os.path.join(base, "main.py")
+                target = f'"{exe}" "{script}"'
+            import tempfile
+            bat = os.path.join(tempfile.gettempdir(), "nitgen_gateway_restart.bat")
+            pid = os.getpid()
+            old_port = self._running_port
+            try:
+                new_port = int(read_env().get("HEALTH_PORT") or old_port)
+            except (TypeError, ValueError):
+                new_port = old_port
+            ports = sorted({old_port, new_port})
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write("@echo off\r\n")
+                f.write("chcp 65001 >nul\r\n")
+                # tunggu proses lama benar-benar mati (max ~60 detik)
+                f.write(f':waitpid\r\n')
+                f.write(f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n')
+                f.write("if not errorlevel 1 (\r\n")
+                f.write("  timeout /t 1 /nobreak >nul\r\n")
+                f.write("  goto waitpid\r\n")
+                f.write(")\r\n")
+                # tunggu port health (lama & baru) bebas
+                f.write(f':waitport\r\n')
+                f.write("set PORTBUSY=0\r\n")
+                for p in ports:
+                    f.write(
+                        f'netstat -ano | findstr ":{p} " | findstr "LISTENING" >nul'
+                        " && set PORTBUSY=1\r\n"
+                    )
+                f.write("if \"%PORTBUSY%\"==\"1\" (\r\n")
+                f.write("  timeout /t 1 /nobreak >nul\r\n")
+                f.write("  goto waitport\r\n")
+                f.write(")\r\n")
+                f.write(f"start \"\" {target}\r\n")
+                f.write('del "%~f0"\r\n')
+            flags = 0x08000000  # CREATE_NO_WINDOW
+            subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+            logger.info("Restart dijadwalkan; menunggu proses lama & port bebas.")
+        except Exception:
+            logger.exception("Gagal menjadwalkan restart")
+            messagebox.showerror(
+                "Restart gagal",
+                "Tidak dapat menjadwalkan restart otomatis.\nSilakan tutup dan buka ulang aplikasi manual.",
+            )
+            return
+        self.quit()
+
+    def _build_database(self, parent):
+        wrap = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
+        wrap.pack(fill="both", expand=True)
+        top = ttk.Frame(wrap, style="Bg.TFrame")
+        top.pack(fill="x")
+        ttk.Button(top, text="Muat Ulang", style="Primary.TButton", command=self._load_db).pack(side="left")
+        ttk.Button(top, text="Buka File DB", style="Action.TButton", command=self._open_db_file).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="Kirim Ulang Terpilih", style="Action.TButton", command=self._retry_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="Kirim Ulang Semua", style="Action.TButton", command=self._retry_all).pack(side="left", padx=(8, 0))
+        self._db_info = tk.StringVar(value="Klik Muat Ulang untuk memuat.")
+        self._db_info_lbl = tk.Label(
+            top, textvariable=self._db_info, bg=BG, fg=DIM,
+            font=("Segoe UI", 9), padx=12, pady=4,
+        )
+        self._db_info_lbl.pack(side="left", padx=(12, 0))
+        cols = (
+            ("id", "ID", 56), ("pin", "PIN", 90), ("event", "Event Time", 140),
+            ("ts", "Diterima", 140), ("retry", "Retry", 56),
+            ("next", "Next Attempt", 140), ("url", "Webhook URL", 200),
+        )
+        tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings", height=15, selectmode="extended")
+        for c, t, w in cols:
+            tree.heading(c, text=t)
+            tree.column(c, width=w, anchor="w")
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True, pady=(8, 0))
+        scroll.pack(side="right", fill="y", pady=(8, 0))
+        tree.bind("<Double-1>", lambda e: self._retry_selected())
+        self._db_tree = tree
+
+    def _load_db(self):
+        try:
+            conn = sqlite3.connect(DATABASE_SQLITE, timeout=5)
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM logs")
+            total = cur.fetchone()[0]
+            cur.execute(
+                "SELECT id, pin, event_time, timestamp, retry_count, "
+                "next_attempt_at, webhook_url "
+                "FROM logs ORDER BY id DESC LIMIT 500"
+            )
+            rows = cur.fetchall()
+            conn.close()
+        except Exception as e:
+            self._db_info.set("Gagal membaca DB: " + str(e))
+            return
+        for item in self._db_tree.get_children():
+            self._db_tree.delete(item)
+        for row in rows:
+            vals = [(x if x not in (None, "") else "-") for x in row]
+            self._db_tree.insert("", "end", iid=str(row[0]), values=vals)
+        self._db_info.set(
+            str(total) + " baris antrean. Menampilkan " + str(len(rows))
+            + " terbaru. (klik ganda untuk kirim ulang)"
+        )
+        self._flash_widget(getattr(self, "_db_info_lbl", None))
+
+    def _retry_selected(self):
+        ids = [int(i) for i in self._db_tree.selection() if str(i).isdigit()]
+        if not ids:
+            messagebox.showinfo("Kirim Ulang", "Pilih dulu baris di tabel.")
+            return
+        self._retry_ids(ids, source="db")
+
+    def _retry_all(self):
+        ids = [int(i) for i in self._db_tree.get_children() if str(i).isdigit()]
+        if not ids:
+            messagebox.showinfo("Kirim Ulang", "Tidak ada baris pada tabel.")
+            return
+        if not messagebox.askyesno("Kirim Ulang", f"Kirim ulang {len(ids)} baris?"):
+            return
+        self._retry_ids(ids, source="db")
+
+    def _retry_ids(self, ids, source="db"):
+        info_var = self._q_info if source == "query" else self._db_info
+        info_var.set(f"Mengirim ulang {len(ids)} baris...")
+
+        def worker():
+            ok = fail = 0
+            for log_id in ids:
+                try:
+                    if WebhookSender.resend_by_id(log_id):
+                        ok += 1
+                    else:
+                        fail += 1
+                except Exception:
+                    logger.exception("resend id=%s gagal", log_id)
+                    fail += 1
+
+            def done():
+                messagebox.showinfo(
+                    "Kirim Ulang",
+                    f"Selesai. Berhasil: {ok}, Gagal: {fail}.",
+                )
+                try:
+                    self._load_db()
+                except Exception:
+                    pass
+                if source == "query":
+                    try:
+                        self._run_query()
+                    except Exception:
+                        pass
+
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="db-resend").start()
+
+    def _open_db_file(self):
+        try:
+            os.startfile(DATABASE_SQLITE)  # type: ignore[attr-defined]
+        except Exception:
+            self._open_folder()
+
+    def _build_query(self, parent):
+        wrap = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
+        wrap.pack(fill="both", expand=True)
+        form = ttk.Frame(wrap, style="Card.TFrame", padding=(16, 12))
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+        self._q_from = tk.StringVar()
+        self._q_to = tk.StringVar()
+        self._q_pin = tk.StringVar()
+        ttk.Label(form, text="Dari tanggal", style="CardLabel.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6), padx=(0, 8))
+        ttk.Label(form, text="Sampai tanggal", style="CardLabel.TLabel").grid(row=0, column=2, sticky="w", pady=(0, 6), padx=(0, 8))
+        if DateEntry is not None:
+            self._q_from_dp = DateEntry(
+                form, textvariable=self._q_from, date_pattern="yyyy-mm-dd",
+                width=16, background=ACCENT, foreground="#ffffff",
+                borderwidth=0, font=("Segoe UI", 10),
+            )
+            self._q_from_dp.grid(row=0, column=1, sticky="w", pady=(0, 6), padx=(0, 16))
+            self._q_to_dp = DateEntry(
+                form, textvariable=self._q_to, date_pattern="yyyy-mm-dd",
+                width=16, background=ACCENT, foreground="#ffffff",
+                borderwidth=0, font=("Segoe UI", 10),
+            )
+            self._q_to_dp.grid(row=0, column=3, sticky="w", pady=(0, 6))
+            self._q_from.set("")
+            self._q_to.set("")
+            try:
+                self._q_from_dp.delete(0, "end")
+                self._q_to_dp.delete(0, "end")
+            except Exception:
+                pass
+            ttk.Button(form, text="Hari Ini", style="Action.TButton",
+                       command=self._set_today_range).grid(
+                row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        else:
+            ttk.Entry(form, textvariable=self._q_from).grid(row=0, column=1, sticky="ew", pady=(0, 6), padx=(0, 16))
+            ttk.Entry(form, textvariable=self._q_to).grid(row=0, column=3, sticky="ew", pady=(0, 6))
+        ttk.Label(form, text="NIP / PIN", style="CardLabel.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(form, textvariable=self._q_pin).grid(row=1, column=1, sticky="ew", padx=(0, 16))
+        bar = ttk.Frame(form, style="Card.TFrame")
+        bar.grid(row=1, column=2, columnspan=2, sticky="e")
+        ttk.Button(bar, text="Cari", style="Primary.TButton", command=self._run_query).pack(side="left")
+        ttk.Button(bar, text="Reset", style="Action.TButton", command=self._reset_query).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Kirim Ulang Terpilih", style="Action.TButton", command=self._retry_query_selected).pack(side="left", padx=(8, 0))
+        self._q_info = tk.StringVar(value="Isi filter lalu klik Cari. Kosongkan untuk melihat data terbaru.")
+        self._q_info_lbl = tk.Label(
+            wrap, textvariable=self._q_info, bg=BG, fg=DIM,
+            font=("Segoe UI", 9), padx=8, pady=4, anchor="w",
+        )
+        self._q_info_lbl.pack(fill="x", pady=(8, 0))
+        cols = (
+            ("id", "ID", 50), ("etime", "Waktu Data", 140), ("pin", "PIN", 100),
+            ("retry", "Retry", 50), ("next", "Next Attempt", 140),
+            ("url", "Webhook URL", 220), ("trace", "Trace", 100),
+        )
+        tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings", height=18, selectmode="extended")
+        for c, t, w in cols:
+            tree.heading(c, text=t)
+            tree.column(c, width=w, anchor="w")
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True, pady=(8, 0))
+        scroll.pack(side="right", fill="y", pady=(8, 0))
+        self._q_tree = tree
+
+    def _tick(self):
+        try:
+            self._refresh()
+        finally:
+            self.root.after(1500, self._tick)
+
+    def _refresh(self):
+        try:
+            snap = HealthMonitor.snapshot()
+        except Exception:
+            logger.exception("snapshot gagal")
+            return
+        state = snap.get("poller_state", "?")
+        color, label = STATE_MAP.get(state, (DIM, str(state).upper()))
+        if state != getattr(self, "_last_state", None):
+            self._last_state = state
+            self._pulse_state()
+        self._dot.configure(fg=color)
+        self._state.configure(text=label, fg=color)
+        self._sub.configure(
+            text="last_poll=" + str(snap.get("last_poll_status") or "-")
+            + "   .   errors=" + str(snap.get("consecutive_errors", 0))
+            + "   .   trace=" + str(snap.get("last_trace_id") or "-")
+        )
+        v = self._vars
+        v["uptime"].set(_fmt_age(snap.get("uptime_seconds")))
+        v["last_poll"].set(_fmt_age(snap.get("last_poll_age_seconds")) + " lalu")
+        v["last_row"].set(_fmt_age(snap.get("last_row_age_seconds")) + " lalu")
+        v["polls"].set(str(snap.get("total_polls", 0)))
+        v["rows"].set(str(snap.get("total_rows_processed", 0)))
+        v["duration"].set(str(snap.get("last_poll_duration_ms") or 0) + " ms")
+        v["sent"].set(
+            str(snap.get("total_sent_ok", 0)) + " / " + str(snap.get("total_sent_fail", 0))
+        )
+        v["retry"].set(
+            str(snap.get("total_retries_sent", 0)) + " / " + str(snap.get("total_retries_failed", 0))
+        )
+        v["queue"].set(str(snap.get("queue_depth", 0)))
+        err = snap.get("last_error")
+        if err:
+            self._err.set("Error terakhir: " + str(err)[:200])
+            if not self._err_lbl.winfo_ismapped():
+                self._err_lbl.pack(fill="x", padx=24, pady=(4, 0))
+        else:
+            self._err.set("")
+            if self._err_lbl.winfo_ismapped():
+                self._err_lbl.pack_forget()
+
+    def _run_query(self):
+        where = []
+        params = []
+        start = _norm_dt(self._q_from.get(), True)
+        end = _norm_dt(self._q_to.get(), False)
+        if start:
+            where.append("event_time >= ?")
+            params.append(start)
+        if end:
+            where.append("event_time <= ?")
+            params.append(end)
+        pin = self._q_pin.get().strip()
+        if pin:
+            where.append("pin LIKE ?")
+            params.append("%" + pin + "%")
+        sql = (
+            "SELECT id, event_time, pin, retry_count, next_attempt_at, "
+            "webhook_url, trace_id FROM logs"
+        )
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT 500"
+        try:
+            conn = sqlite3.connect(DATABASE_SQLITE, timeout=5)
+            cur = conn.cursor()
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            conn.close()
+        except Exception as e:
+            self._q_info.set("Gagal query: " + str(e))
+            return
+        for item in self._q_tree.get_children():
+            self._q_tree.delete(item)
+        for row in rows:
+            vals = [(x if x not in (None, "") else "-") for x in row]
+            self._q_tree.insert("", "end", values=vals)
+        msg = f"{len(rows)} baris ditemukan (maks. 500)."
+        self._q_info.set(msg)
+        self._flash_widget(getattr(self, "_q_info_lbl", None))
+
+    def _set_today_range(self):
+        today = _dt.date.today().strftime("%Y-%m-%d")
+        self._q_from.set(today)
+        self._q_to.set(today)
+
+    def _reset_query(self):
+        self._q_from.set("")
+        self._q_to.set("")
+        self._q_pin.set("")
+        if DateEntry is not None:
+            for dp in (getattr(self, "_q_from_dp", None), getattr(self, "_q_to_dp", None)):
+                if dp is not None:
+                    try:
+                        dp.delete(0, "end")
+                    except Exception:
+                        pass
+        self._run_query()
+
+    def _retry_query_selected(self):
+        ids = []
+        for item in self._q_tree.selection():
+            vals = self._q_tree.item(item, "values")
+            if vals:
+                try:
+                    ids.append(int(vals[0]))
+                except Exception:
+                    pass
+        if not ids:
+            messagebox.showinfo("Kirim Ulang", "Pilih satu atau lebih baris di tabel dulu.")
+            return
+        self._retry_ids(ids, source="query")
+
+    def _open_log(self):
+        p = os.path.join(app_data_dir(), "error.log")
+        if os.path.exists(p):
+            try:
+                os.startfile(p)  # type: ignore[attr-defined]
+            except Exception:
+                logger.debug("buka log gagal", exc_info=True)
+
+    def _open_folder(self):
+        try:
+            os.startfile(app_data_dir())  # type: ignore[attr-defined]
+        except Exception:
+            logger.debug("buka folder gagal", exc_info=True)
+
+    def _flash_widget(self, widget, base_bg=None, base_fg=None, cycles=8):
+        """Pulse warna background widget dari accent ke warna asli."""
+        if widget is None:
+            return
+        try:
+            bg0 = base_bg or widget.cget("background")
+            fg0 = base_fg or widget.cget("foreground")
+        except Exception:
+            return
+
+        def step(n):
+            if n > cycles:
+                try:
+                    widget.configure(background=bg0, foreground=fg0)
+                except Exception:
+                    pass
+                return
+            phase = n / cycles
+            intensity = 0.45 * (1 - abs(2 * phase - 1))
+            try:
+                widget.configure(
+                    background=_blend(bg0, ACCENT, intensity),
+                    foreground=_blend(fg0, "#ffffff", intensity),
+                )
+            except Exception:
+                return
+            widget.after(40, lambda: step(n + 1))
+
+        step(1)
+
+    def _nav_hover(self, btn, entering):
+        if getattr(btn, "_active", False):
+            return
+        try:
+            btn.configure(fg=FG if entering else DIM, bg=BORDER if entering else CARD2)
+        except Exception:
+            pass
+
+    def _show_tab(self, key):
+        if key not in self._nav_btns:
+            return
+        for k, (btn, frame) in self._nav_btns.items():
+            active = k == key
+            btn._active = active
+            try:
+                btn.configure(
+                    fg=ACCENT if active else DIM,
+                    bg=CARD2,
+                )
+            except Exception:
+                pass
+            if active:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        self._active_tab = key
+        # geser underline ke bawah tombol aktif
+        btn, _ = self._nav_btns[key]
+        try:
+            x = btn.winfo_x()
+            w = btn.winfo_width()
+            self._nav_underline.place(x=x, y=btn.winfo_height() - 3, width=w, height=3)
+            self._nav_underline.lift()
+        except Exception:
+            pass
+        # animasi saat pindah tab
+        if key == "dash":
+            try:
+                self._refresh()
+                self._flash_widget(self._state, cycles=6)
+            except Exception:
+                pass
+
+    def _pulse_state(self):
+        """Animasi pulse pada titik status (glow dari BG ke warna state)."""
+        if not hasattr(self, "_dot"):
+            return
+        try:
+            target = self._dot.cget("fg")
+        except Exception:
+            return
+        if target not in (ERR, WARN, OK, INFO):
+            return
+        if getattr(self, "_pulse_active", False):
+            return
+        self._pulse_active = True
+        frames = 10
+
+        def step(n):
+            if n > frames:
+                try:
+                    self._dot.configure(fg=target)
+                finally:
+                    self._pulse_active = False
+                return
+            phase = n / frames
+            amount = 0.9 * (1 - abs(2 * phase - 1))
+            try:
+                self._dot.configure(fg=_blend(BG, target, amount))
+            except Exception:
+                self._pulse_active = False
+                return
+            self.root.after(45, lambda: step(n + 1))
+
+        step(1)
+
+    def hide(self):
+        self.root.withdraw()
+
+    def show(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            logger.debug("show gagal", exc_info=True)
+
+    def quit(self):
+        try:
+            self._on_quit()
+        finally:
+            try:
+                self.root.quit()
+                self.root.destroy()
+            except Exception:
+                pass
+
+    def run(self):
+        self.root.mainloop()

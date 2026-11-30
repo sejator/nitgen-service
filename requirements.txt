@@ -19,3 +19,4 @@ typing_extensions==4.12.2
 urllib3==2.2.3
 watchdog==6.0.0
 yarl==1.18.3
+tkcalendar==1.6.1

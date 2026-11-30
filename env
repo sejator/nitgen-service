@@ -1,11 +1,35 @@
-# App
+# Nitgen Service Gateway - konfigurasi (contoh / dummy)
+# Salin file ini ke C:\ProgramData\NitgenServiceGateway\.env lalu sesuaikan.
+
+# Umum
 DEBUG=True
-WEBHOOK_URLS=https://example1.com,https://example2.com
-SECRET_KEY=xxx
-TELEGRAM_TOKEN=xxx
-TELEGRAM_CHAT_ID=xxx
-MDB_PATH=/path/to
+UI_THEME=system
+
+# Webhook
+WEBHOOK_URLS=https://example1.com/webhook,https://example2.com/webhook
+SECRET_KEY=ubah-dengan-secret-hmac-anda
+
+# Telegram
+TELEGRAM_TOKEN=123456789:AAExampleTokenExampleTokenExample
+TELEGRAM_CHAT_ID=-1000000000000
+
+# Database MDB
+MDB_PATH="D:/path/ke/folder/mdb/"
 MDB_FILE=NITGENDBAC.mdb
-MDB_PASS=xxx
-# maksimal kirim ulang data ke webhook
+MDB_PASS=password_mdb
+
+# Polling
+POLL_INTERVAL=20
+RETRY_INTERVAL=60
 MAX_RETRY=3
+BACKOFF_BASE=15
+BACKOFF_MAX=3600
+
+# Health
+HEALTH_HOST=127.0.0.1
+HEALTH_PORT=8787
+HEALTH_STALE_SECONDS=120
+HEALTH_ERROR_THRESHOLD=3
+
+# Heartbeat
+HEARTBEAT_INTERVAL=1800
