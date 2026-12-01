@@ -196,6 +196,189 @@ def _fmt_age(seconds) -> str:
     return str(s // 3600) + "j " + str((s % 3600) // 60) + "m"
 
 
+class _ModernCheck(tk.Canvas):
+    def __init__(self, parent, variable, text="", command=None, bg_color=None, **kw):
+        bg0 = bg_color if bg_color is not None else BG
+        pad_x = 6
+        box = 18
+        gap = 8
+        text_w = (len(text) * 8 + 10) if text else 0
+        w = pad_x + box + gap + text_w + pad_x
+        h = 26
+        super().__init__(parent, width=w, height=h, bg=bg0, highlightthickness=0, bd=0, cursor="hand2", **kw)
+        self._var = variable
+        self._text = text
+        self._cmd = command
+        self._bg0 = bg0
+        self._hover = False
+        self._box = box
+        self._gap = gap
+        self._pad_x = pad_x
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        try:
+            self._trace_id = self._var.trace_add("write", lambda *_: self.redraw())
+        except Exception:
+            self._trace_id = None
+        self.redraw()
+
+    def set_bg(self, bg_color):
+        self._bg0 = bg_color
+        self.configure(bg=bg_color)
+        self.redraw()
+
+    def _on_enter(self, _e):
+        self._hover = True
+        self.redraw()
+
+    def _on_leave(self, _e):
+        self._hover = False
+        self.redraw()
+
+    def _on_click(self, _e):
+        try:
+            self._var.set(not bool(self._var.get()))
+        except Exception:
+            pass
+        if callable(self._cmd):
+            self._cmd()
+
+    def redraw(self):
+        self.delete("all")
+        try:
+            checked = bool(self._var.get())
+        except Exception:
+            checked = False
+        x0 = self._pad_x
+        y0 = (int(self.cget("height")) - self._box) // 2
+        x1 = x0 + self._box
+        y1 = y0 + self._box
+        fill_col = ACCENT if checked else (CARD2 if not self._hover else BORDER)
+        outline_col = ACCENT if checked else (ACCENT if self._hover else BORDER)
+        self.create_rectangle(x0, y0, x1, y1, fill=fill_col, outline=outline_col, width=1.5)
+        if checked:
+            self.create_line(
+                x0 + 4, y0 + 9, x0 + 8, y0 + 13, x0 + 14, y0 + 5,
+                fill="#ffffff", width=2, capstyle="round", joinstyle="round"
+            )
+        if self._text:
+            fg_col = FG if (checked or self._hover) else DIM
+            self.create_text(
+                x1 + self._gap, (int(self.cget("height")) // 2),
+                text=self._text, anchor="w", fill=fg_col, font=("Segoe UI", 9)
+            )
+
+
+def _bind_mousewheel(canvas, root):
+    def _on_wheel(event):
+        if not canvas.winfo_exists():
+            return
+        try:
+            if str(canvas.cget("state")) == "disabled":
+                return
+        except Exception:
+            pass
+        # Hanya scroll jika pointer berada di dalam canvas atau keturunannya
+        px, py = root.winfo_pointerxy()
+        w = root.winfo_containing(px, py)
+        inside = False
+        while w is not None:
+            if w == canvas:
+                inside = True
+                break
+            w = getattr(w, "master", None)
+        if not inside:
+            return
+        if getattr(event, "num", None) == 4:
+            canvas.yview_scroll(-3, "units")
+            return "break"
+        if getattr(event, "num", None) == 5:
+            canvas.yview_scroll(3, "units")
+            return "break"
+        delta = getattr(event, "delta", 0)
+        if delta:
+            steps = int(-delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            canvas.yview_scroll(steps * 3, "units")
+            return "break"
+
+    root.bind_all("<MouseWheel>", _on_wheel, add="+")
+    root.bind_all("<Button-4>", _on_wheel, add="+")
+    root.bind_all("<Button-5>", _on_wheel, add="+")
+
+def _apply_date_entry_theme(dp):
+    if dp is None:
+        return
+    try:
+        st = ttk.Style()
+        for style_name in ("TCombobox", dp.cget("style")):
+            if not style_name:
+                continue
+            try:
+                st.configure(
+                    style_name,
+                    fieldbackground=CARD2,
+                    background=CARD2,
+                    foreground=FG,
+                    arrowcolor=FG,
+                    bordercolor=BORDER,
+                    lightcolor=BORDER,
+                    darkcolor=BORDER,
+                    insertcolor=FG,
+                    padding=(8, 6),
+                )
+                st.map(
+                    style_name,
+                    fieldbackground=[("readonly", CARD2), ("focus", CARD), ("!focus", CARD2)],
+                    foreground=[("readonly", FG), ("!focus", FG)],
+                    bordercolor=[("focus", ACCENT), ("!focus", BORDER)],
+                )
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        dp.configure(
+            background=CARD2,
+            foreground=FG,
+            bordercolor=BORDER,
+            headersbackground=CARD2,
+            headersforeground=ACCENT,
+            selectbackground=ACCENT,
+            selectforeground="#ffffff",
+            normalbackground=CARD,
+            normalforeground=FG,
+            weekendbackground=CARD2,
+            weekendforeground=DIM,
+            othermonthbackground=BG,
+            othermonthforeground=DIM,
+            othermonthwebackground=BG,
+            othermonthweforeground=DIM,
+            arrowcolor=FG,
+        )
+    except Exception:
+        pass
+    # Paksa warna entry internal DateEntry bila tersedia
+    try:
+        for child in dp.winfo_children():
+            cls = child.winfo_class()
+            if cls in ("Entry", "TEntry"):
+                try:
+                    child.configure(bg=CARD2, fg=FG, insertbackground=FG)
+                except Exception:
+                    pass
+                try:
+                    child.configure(fieldbackground=CARD2, foreground=FG, insertcolor=FG)
+                except Exception:
+                    pass
+            elif cls in ("Button", "TButton", "Menubutton", "TMenubutton"):
+                try:
+                    child.configure(bg=CARD2, fg=FG, activebackground=BORDER, activeforeground=FG)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
 class AppWindow(FingerTabMixin):
     def __init__(self, on_quit, start_hidden=False):
         self._on_quit = on_quit
@@ -470,6 +653,7 @@ class AppWindow(FingerTabMixin):
         canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         canvas.bind("<Configure>", lambda e: canvas.itemconfig("inner", width=e.width))
+        _bind_mousewheel(canvas, self.root)
         cur = read_env()
         grid = ttk.Frame(inner, style="Bg.TFrame", padding=(4, 0))
         grid.pack(fill="both", expand=True)
@@ -504,7 +688,7 @@ class AppWindow(FingerTabMixin):
         cell = ttk.Frame(grid, style="Bg.TFrame")
         cell.grid(row=row, column=1, sticky="ew", padx=4, pady=3)
         self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
-        ttk.Checkbutton(cell, variable=self._autostart_var, command=self._toggle_autostart).pack(side="left")
+        _ModernCheck(cell, variable=self._autostart_var, command=self._toggle_autostart, bg_color=BG).pack(side="left")
         row += 1
 
         bar = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 12, 4, 6))
@@ -843,15 +1027,15 @@ class AppWindow(FingerTabMixin):
         if DateEntry is not None:
             self._q_from_dp = DateEntry(
                 form, textvariable=self._q_from, date_pattern="yyyy-mm-dd",
-                width=16, background=ACCENT, foreground="#ffffff",
-                borderwidth=0, font=("Segoe UI", 10),
+                width=16, borderwidth=1, font=("Segoe UI", 10),
             )
+            _apply_date_entry_theme(self._q_from_dp)
             self._q_from_dp.grid(row=0, column=1, sticky="w", pady=(0, 6), padx=(0, 16))
             self._q_to_dp = DateEntry(
                 form, textvariable=self._q_to, date_pattern="yyyy-mm-dd",
-                width=16, background=ACCENT, foreground="#ffffff",
-                borderwidth=0, font=("Segoe UI", 10),
+                width=16, borderwidth=1, font=("Segoe UI", 10),
             )
+            _apply_date_entry_theme(self._q_to_dp)
             self._q_to_dp.grid(row=0, column=3, sticky="w", pady=(0, 6))
             self._q_from.set("")
             self._q_to.set("")
@@ -863,8 +1047,8 @@ class AppWindow(FingerTabMixin):
             ttk.Button(form, text="Hari Ini", style="Action.TButton",
                        command=self._set_today_range).grid(
                 row=2, column=0, sticky="w", pady=(4, 0))
-            ttk.Checkbutton(form, text="Hanya yang OK", variable=self._q_ok_only,
-                            command=self._run_query).grid(
+            _ModernCheck(form, text="Hanya yang OK", variable=self._q_ok_only,
+                         command=self._run_query, bg_color=CARD).grid(
                 row=2, column=1, sticky="w", pady=(4, 0), padx=(8, 0))
         else:
             ttk.Entry(form, textvariable=self._q_from).grid(row=0, column=1, sticky="ew", pady=(0, 6), padx=(0, 16))
