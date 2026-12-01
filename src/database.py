@@ -53,6 +53,11 @@ class DatabaseConnection:
             os.makedirs(os.path.dirname(DATABASE_SQLITE) or ".", exist_ok=True)
             conn = sqlite3.connect(DATABASE_SQLITE, timeout=30)
             cursor = conn.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA synchronous=NORMAL;")
+            except sqlite3.Error:
+                pass
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS logs (

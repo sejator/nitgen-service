@@ -202,3 +202,34 @@ Ubah HEALTH_PORT di tab Settings (mis. 18091), Simpan, restart aplikasi.
 ## Lisensi
 
 Internal use.
+
+## Cara Menjalankan Skrip Build (`build.ps1` & `build.bat`)
+
+Kedua skrip berada di root direktori proyek untuk membersihkan folder `build/` dan `dist/` lama, membangun executable (`NitgenServiceGateway.exe`) dengan PyInstaller, lalu mengompilasi installer (`NitgenServiceGateway-Setup.exe`) menggunakan Inno Setup 6 (`ISCC.exe`).
+
+### Prasyarat
+
+- Python terpasang dan dapat diakses lewat perintah `python` (dengan PyInstaller dan dependensi proyek terpasang).
+- Inno Setup 6 terpasang di `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`.
+- File `NitgenServiceGateway.spec` dan `installer\nitgen-service-gateway.iss` tersedia di lokasi yang sesuai.
+
+### 1. Menjalankan `build.bat` (CMD / Klik Ganda)
+
+```cmd
+cd /d D:\dekatama\nitgen-service
+build.bat
+```
+
+### 2. Menjalankan `build.ps1` (PowerShell)
+
+```powershell
+Set-Location D:\dekatama\nitgen-service
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+### Verifikasi Hasil Build
+
+Pastikan artefak berikut terbentuk di folder `dist\`:
+
+- `dist\NitgenServiceGateway.exe`
+- `dist\NitgenServiceGateway-Setup.exe`

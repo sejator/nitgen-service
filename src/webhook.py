@@ -1,5 +1,6 @@
 import hmac
 import hashlib
+import html
 import json
 import logging
 import random
@@ -66,6 +67,28 @@ def _build_headers(signature: str, trace_id: str | None = None) -> dict:
     return headers
 
 
+def _escape_html(val: object) -> str:
+    return html.escape(str(val if val is not None else ""), quote=True)
+
+
+def _format_error_message(url: str, trace_id: str | None, err: object) -> str:
+    safe_url = _escape_html(url or "-")
+    safe_trace = _escape_html(trace_id or "-")
+    safe_err = _escape_html(str(err or "").strip())
+    return (
+        "<b>ERROR WEBHOOK NITGEN</b>\n"
+        f"URL: <code>{safe_url}</code>\n"
+        f"Trace: <code>{safe_trace}</code>\n"
+        f"Error: <code>{safe_err}</code>"
+    )
+
+
+def _format_payload_message(title: str, payload: object) -> str:
+    safe_title = _escape_html(title)
+    safe_payload = _escape_html(payload)
+    return f"<b>{safe_title}</b>\n\n<pre>{safe_payload}</pre>"
+
+
 class WebhookSender:
     @staticmethod
     def send_notification(category: str, message: str, dedup_key: str | None = None, cooldown_sec: int | None = None) -> bool:
@@ -126,7 +149,7 @@ class WebhookSender:
 
                 WebhookSender.send_notification(
                     "attendance",
-                    f"<b>WEBHOOK NITGEN</b>\n\n<pre>{payload}</pre>",
+                    _format_payload_message("WEBHOOK NITGEN", payload),
                     dedup_key="attendance_sent",
                     cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
                 )
@@ -138,7 +161,7 @@ class WebhookSender:
                 WebhookSender.save_to_database(payload, signature, url, trace_id)
                 WebhookSender.send_notification(
                     "webhook_error",
-                    f"<b>ERROR WEBHOOK NITGEN</b>\nURL: <code>{url}</code>\nTrace: <code>{trace_id or "-"}</code>\nError: <code>{e}</code>",
+                    _format_error_message(url, trace_id, e),
                     dedup_key=f"send:{url}:{type(e).__name__}",
                 )
 
@@ -158,11 +181,12 @@ class WebhookSender:
         ).hexdigest()
         if not WEBHOOK_URLS:
             for url in ("",):
+                err_msg = "WEBHOOK_URLS kosong"
                 WebhookSender.save_to_database(payload, signature, url, trace_id)
                 WebhookSender.send_notification(
                     "webhook_error",
-                    f"<b>ERROR WEBHOOK NITGEN</b>\nURL: <code>{url}</code>\nTrace: <code>{trace_id or "-"}</code>\nError: <code>{e}</code>",
-                    dedup_key=f"send:{url}:{type(e).__name__}",
+                    _format_error_message(url, trace_id, err_msg),
+                    dedup_key=f"send:{url}:EmptyWebhookURLs",
                 )
             return False
         all_ok = True
@@ -172,13 +196,13 @@ class WebhookSender:
                 response = requests.post(
                     url, data=payload, headers=headers, timeout=30
                 )
-                response.raise_for_status()
+                response.raise_for_status()  # gagal -> masuk antrean retry SQLite, tidak dihapus
                 HealthMonitor.record_sent(True)
                 logger.info(f"Payload berhasil dikirim ke {url}")
 
                 WebhookSender.send_notification(
                     "attendance",
-                    f"<b>RESEND MANUAL NITGEN</b>\n\n<pre>{payload}</pre>",
+                    _format_payload_message("RESEND MANUAL NITGEN", payload),
                     dedup_key="attendance_resend",
                     cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
                 )
@@ -191,7 +215,7 @@ class WebhookSender:
                 WebhookSender.save_to_database(payload, signature, url, trace_id)
                 WebhookSender.send_notification(
                     "webhook_error",
-                    f"<b>ERROR WEBHOOK NITGEN</b>\nURL: <code>{url}</code>\nTrace: <code>{trace_id or "-"}</code>\nError: <code>{e}</code>",
+                    _format_error_message(url, trace_id, e),
                     dedup_key=f"send:{url}:{type(e).__name__}",
                 )
         return all_ok
@@ -330,7 +354,7 @@ class WebhookSender:
 
                     WebhookSender.send_notification(
                         "attendance",
-                        f"<b>RETRY WEBHOOK NITGEN</b>\n\n<pre>{payload}</pre>",
+                        _format_payload_message("RETRY WEBHOOK NITGEN", payload),
                         dedup_key="attendance_retry",
                         cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
                     )

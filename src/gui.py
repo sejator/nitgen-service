@@ -18,9 +18,10 @@ from src.config import DATABASE_SQLITE, HEALTH_PORT
 from src.health import HealthMonitor
 from src.paths import APP_NAME, app_data_dir, resource_path
 from src.settings import ENV_FIELDS, export_env, import_env, read_env, write_env
+from src.timestamp import TimestampManager
 from src.webhook import WebhookSender
 from src.finger_db import FingerDB, describe_authtype
-from src.finger_log import LogDB
+from src.finger_log import LogDB, PAGE_SIZE
 from src.gui_finger import FingerTabMixin
 
 try:
@@ -380,8 +381,9 @@ def _apply_date_entry_theme(dp):
         pass
 
 class AppWindow(FingerTabMixin):
-    def __init__(self, on_quit, start_hidden=False):
+    def __init__(self, on_quit, start_hidden=False, on_clear_log=None):
         self._on_quit = on_quit
+        self._on_clear_log = on_clear_log
         self._theme_pref = theme.get_pref()
         _apply_palette(theme.resolve(self._theme_pref))
         self.root = tk.Tk()
@@ -614,12 +616,13 @@ class AppWindow(FingerTabMixin):
         self._card(mid, "UPTIME", "uptime", 0, 0)
         self._card(mid, "POLL TERAKHIR", "last_poll", 0, 1)
         self._card(mid, "DATA TERAKHIR", "last_row", 0, 2)
-        self._card(mid, "TOTAL POLL", "polls", 1, 0)
-        self._card(mid, "TOTAL ROWS", "rows", 1, 1)
-        self._card(mid, "DURASI POLL", "duration", 1, 2)
-        self._card(mid, "KIRIM OK/GAGAL", "sent", 2, 0)
-        self._card(mid, "RETRY OK/GAGAL", "retry", 2, 1)
-        self._card(mid, "ANTREAN", "queue", 2, 2)
+        self._card(mid, "TERAKHIR WAKTU DIPROSES", "last_processed", 1, 0)
+        self._card(mid, "TOTAL POLL", "polls", 1, 1)
+        self._card(mid, "TOTAL ROWS", "rows", 1, 2)
+        self._card(mid, "DURASI POLL", "duration", 2, 0)
+        self._card(mid, "KIRIM OK/GAGAL", "sent", 2, 1)
+        self._card(mid, "RETRY OK/GAGAL", "retry", 2, 2)
+        self._card(mid, "ANTREAN", "queue", 3, 0)
 
         self._err = tk.StringVar(value="")
         self._err_lbl = tk.Label(
@@ -634,6 +637,8 @@ class AppWindow(FingerTabMixin):
                    command=self._refresh).pack(side="left")
         ttk.Button(bar, text="Log", style="Action.TButton",
                    command=self._open_log).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Clear Error Log", style="Action.TButton",
+                   command=self._clear_error_log).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Folder Data", style="Action.TButton",
                    command=self._open_folder).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Keluar", style="Danger.TButton",
@@ -1021,6 +1026,10 @@ class AppWindow(FingerTabMixin):
 
     def _build_query(self, parent):
         self._q_rows = {}
+        self._q_offset = 0
+        self._q_has_more = False
+        self._q_loading = False
+        self._q_filter = ("", "", "", False)
         wrap = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
         wrap.pack(fill="both", expand=True)
         form = ttk.Frame(wrap, style="Card.TFrame", padding=(16, 12))
@@ -1068,6 +1077,8 @@ class AppWindow(FingerTabMixin):
         bar.grid(row=1, column=2, columnspan=2, sticky="e")
         ttk.Button(bar, text="Cari", style="Primary.TButton", command=self._run_query).pack(side="left")
         ttk.Button(bar, text="Reset", style="Action.TButton", command=self._reset_query).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Muat Semua", style="Action.TButton", command=self._load_all_query).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Pilih Semua", style="Action.TButton", command=self._select_all_query).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Kirim Ulang Terpilih", style="Action.TButton", command=self._retry_query_selected).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text='Kirim Semua', style='Action.TButton', command=self._retry_query_all).pack(side='left', padx=(8, 0))
         self._q_info = tk.StringVar(value="Isi filter lalu klik Cari untuk memuat log absensi dari MDB. Kosongkan filter untuk 500 log terbaru.")
@@ -1086,12 +1097,18 @@ class AppWindow(FingerTabMixin):
         for c, t, w in cols:
             tree.heading(c, text=t)
             tree.column(c, width=w, anchor="w")
-        scroll = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=self._on_query_scroll_cmd)
+        tree.configure(yscrollcommand=self._on_query_yscroll)
         tree.pack(side="left", fill="both", expand=True, pady=(8, 0))
         scroll.pack(side="right", fill="y", pady=(8, 0))
+        self._q_scroll = scroll
         self._q_tree = tree
         tree.bind('<Double-1>', lambda e: self._retry_query_selected())
+        tree.bind('<Control-a>', self._on_query_select_all_shortcut)
+        tree.bind('<Control-A>', self._on_query_select_all_shortcut)
+        tree.bind('<MouseWheel>', lambda e: self.root.after(20, self._check_query_autoscroll), add='+')
+        tree.bind('<KeyRelease-Down>', lambda e: self.root.after(20, self._check_query_autoscroll), add='+')
+        tree.bind('<KeyRelease-End>', lambda e: self.root.after(20, self._check_query_autoscroll), add='+')
 
     def _tick(self):
         try:
@@ -1121,6 +1138,7 @@ class AppWindow(FingerTabMixin):
         v["uptime"].set(_fmt_age(snap.get("uptime_seconds")))
         v["last_poll"].set(_fmt_age(snap.get("last_poll_age_seconds")) + " lalu")
         v["last_row"].set(_fmt_age(snap.get("last_row_age_seconds")) + " lalu")
+        v["last_processed"].set(TimestampManager.read_last_timestamp_text() or "-")
         v["polls"].set(str(snap.get("total_polls", 0)))
         v["rows"].set(str(snap.get("total_rows_processed", 0)))
         v["duration"].set(str(snap.get("last_poll_duration_ms") or 0) + " ms")
@@ -1145,36 +1163,80 @@ class AppWindow(FingerTabMixin):
         start = _norm_dt(self._q_from.get(), True)
         end = _norm_dt(self._q_to.get(), False)
         pin = self._q_pin.get().strip()
-        self._q_info.set('Memuat log absensi dari MDB...')
+        ok_only = bool(self._q_ok_only.get())
+        self._q_filter = (start, end, pin, ok_only)
+        self._q_offset = 0
+        self._q_has_more = False
+        self._fetch_query_page(append=False, load_all=False)
+
+    def _load_all_query(self):
+        if self._q_loading:
+            return
+        start, end, pin, ok_only = self._q_filter
+        if not any(self._q_filter) and (self._q_from.get().strip() or self._q_to.get().strip() or self._q_pin.get().strip() or self._q_ok_only.get()):
+            start = _norm_dt(self._q_from.get(), True)
+            end = _norm_dt(self._q_to.get(), False)
+            pin = self._q_pin.get().strip()
+            ok_only = bool(self._q_ok_only.get())
+            self._q_filter = (start, end, pin, ok_only)
+        self._q_offset = 0
+        self._fetch_query_page(append=False, load_all=True)
+
+    def _fetch_query_page(self, append=False, load_all=False):
+        if self._q_loading:
+            return
+        self._q_loading = True
+        start, end, pin, ok_only = self._q_filter
+        offset = self._q_offset if append else 0
+        limit = 1000000 if load_all else PAGE_SIZE
+        self._q_info.set('Memuat semua log absensi dari MDB...' if load_all else ('Memuat log berikutnya...' if append else 'Memuat log absensi dari MDB...'))
         self._flash_widget(getattr(self, '_q_info_lbl', None), cycles=4)
 
         def worker():
             try:
-                rows = LogDB.list_logs(start=start, end=end, pin=pin, limit=500, ok_only=bool(self._q_ok_only.get()))
+                rows = LogDB.list_logs(
+                    start=start,
+                    end=end,
+                    pin=pin,
+                    limit=limit,
+                    ok_only=ok_only,
+                    offset=offset,
+                )
                 err = None
             except Exception as e:
                 rows = []
                 err = str(e)
 
             def done():
+                self._q_loading = False
                 if err:
                     self._q_info.set('Gagal membaca MDB: ' + err)
                     return
-                for item in self._q_tree.get_children():
-                    self._q_tree.delete(item)
-                self._q_rows = {}
+                if not append:
+                    for item in self._q_tree.get_children():
+                        self._q_tree.delete(item)
+                    self._q_rows = {}
+                added = 0
                 for row in rows:
                     iid = row.logindex or (row.waktu + '|' + row.raw_userid)
+                    if iid in self._q_rows:
+                        iid = f"{iid}#{offset + added}"
                     self._q_rows[iid] = row
                     if row.status == 0:
                         status = 'OK'
                     else:
                         status = 'Gagal (' + str(row.status) + ')'
                     self._q_tree.insert('', 'end', iid=iid, values=(row.logindex or '-', row.waktu, row.pin, row.nama or '-', row.nodeid, status, describe_authtype(row.verifikasi), row.workcode))
-                if not rows:
+                    added += 1
+                total_shown = len(self._q_rows)
+                self._q_offset = total_shown
+                self._q_has_more = (not load_all) and (len(rows) >= PAGE_SIZE)
+                if not total_shown:
                     msg = 'Tidak ada log yang cocok. Longgarkan rentang tanggal atau kosongkan PIN.'
+                elif self._q_has_more:
+                    msg = f'{total_shown} log ditampilkan (terbaru dulu). Scroll ke bawah untuk memuat {PAGE_SIZE} lagi atau klik Muat Semua.'
                 else:
-                    msg = str(len(rows)) + ' log ditampilkan (terbaru dulu). Pilih baris lalu klik Kirim Ulang Terpilih.'
+                    msg = f'{total_shown} log ditampilkan (terbaru dulu). Semua log sesuai filter sudah dimuat.'
                 self._q_info.set(msg)
                 self._flash_widget(getattr(self, '_q_info_lbl', None))
 
@@ -1184,6 +1246,42 @@ class AppWindow(FingerTabMixin):
                 pass
 
         threading.Thread(target=worker, daemon=True, name='mdb-query').start()
+
+    def _on_query_scroll_cmd(self, *args):
+        self._q_tree.yview(*args)
+        self.root.after(20, self._check_query_autoscroll)
+
+    def _on_query_yscroll(self, first, last):
+        try:
+            self._q_scroll.set(first, last)
+        except Exception:
+            pass
+        try:
+            if float(last) >= 0.98:
+                self.root.after(20, self._check_query_autoscroll)
+        except (TypeError, ValueError):
+            pass
+
+    def _check_query_autoscroll(self):
+        if not getattr(self, '_q_has_more', False) or getattr(self, '_q_loading', False):
+            return
+        try:
+            _, last = self._q_tree.yview()
+            if float(last) >= 0.98:
+                self._fetch_query_page(append=True, load_all=False)
+        except Exception:
+            pass
+
+    def _select_all_query(self):
+        children = self._q_tree.get_children()
+        if not children:
+            return
+        self._q_tree.selection_set(children)
+        self._q_tree.focus_set()
+
+    def _on_query_select_all_shortcut(self, _event=None):
+        self._select_all_query()
+        return "break"
 
     def _set_today_range(self):
         today = _dt.date.today().strftime('%Y-%m-%d')
@@ -1265,6 +1363,16 @@ class AppWindow(FingerTabMixin):
 
         threading.Thread(target=worker, daemon=True, name='mdb-resend').start()
 
+
+    def _clear_error_log(self):
+        if callable(self._on_clear_log):
+            ok, msg = self._on_clear_log()
+        else:
+            ok, msg = False, "Handler clear error log tidak tersedia."
+        if ok:
+            messagebox.showinfo("Clear Error Log", msg)
+        else:
+            messagebox.showwarning("Clear Error Log", msg)
 
     def _open_log(self):
         p = os.path.join(app_data_dir(), "error.log")

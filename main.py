@@ -1,5 +1,6 @@
 import os
 import sys
+import ctypes
 import logging
 import platform
 import getpass
@@ -17,19 +18,27 @@ from src.timestamp import TimestampManager
 from src.health import HealthMonitor
 from src.health_server import HealthServer
 from src.heartbeat import heartbeat_loop
-from src.paths import APP_NAME, app_data_dir
+from src.paths import APP_NAME, APP_SLUG, app_data_dir
+
+MUTEX_NAME = "Global\\NitgenServiceGateway_SingleInstance"
+ERROR_MAX_BYTES = 10**6
+ERROR_BACKUP_COUNT = 3
 
 LOG_FILE = os.path.join(app_data_dir(), "error.log")
 LOG_LEVEL = logging.ERROR
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 
+_file_handler: RotatingFileHandler | None = None
+_single_instance_handle = None
+
 if LOG_FILE:
     try:
-        handler = RotatingFileHandler(LOG_FILE, maxBytes=10**6, backupCount=3)
+        handler = RotatingFileHandler(LOG_FILE, maxBytes=ERROR_MAX_BYTES, backupCount=ERROR_BACKUP_COUNT, encoding="utf-8")
     except OSError:
-        fallback_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), slug)
+        fallback_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), APP_SLUG)
         os.makedirs(fallback_dir, exist_ok=True)
-        handler = RotatingFileHandler(os.path.join(fallback_dir, "error.log"), maxBytes=10**6, backupCount=3)
+        handler = RotatingFileHandler(os.path.join(fallback_dir, "error.log"), maxBytes=ERROR_MAX_BYTES, backupCount=ERROR_BACKUP_COUNT, encoding="utf-8")
+    _file_handler = handler
     logging.basicConfig(handlers=[handler], level=LOG_LEVEL, format=LOG_FORMAT)
 else:
     logging.basicConfig(level=LOG_LEVEL, format=LOG_FORMAT)
@@ -37,6 +46,107 @@ else:
 logger = logging.getLogger(__name__)
 
 stop_event = threading.Event()
+
+
+def acquire_single_instance() -> bool:
+    """Pastikan hanya satu instance aplikasi berjalan via Windows named mutex."""
+    global _single_instance_handle
+    if os.name != "nt":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = ctypes.c_ulong
+
+        ERROR_ALREADY_EXISTS = 183
+        handle = kernel32.CreateMutexW(None, True, MUTEX_NAME)
+        last_err = kernel32.GetLastError()
+        if not handle:
+            logger.warning(f"Gagal membuat mutex {MUTEX_NAME} (error={last_err})")
+            return True
+        _single_instance_handle = handle
+        if last_err == ERROR_ALREADY_EXISTS:
+            logger.warning(f"Instance lain sudah berjalan (mutex={MUTEX_NAME})")
+            return False
+        return True
+    except Exception:
+        logger.exception("Gagal memeriksa single-instance mutex")
+        return True
+
+
+def _release_single_instance() -> None:
+    global _single_instance_handle
+    handle = _single_instance_handle
+    _single_instance_handle = None
+    if os.name != "nt" or not handle:
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        kernel32.ReleaseMutex.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+    except Exception:
+        logger.debug("Gagal melepas single-instance mutex", exc_info=True)
+
+
+def clear_error_logs() -> tuple[bool, str]:
+    """Kosongkan error.log dan hapus file rotasi error.log.* secara aman."""
+    targets: list[str] = []
+    primary_log = _file_handler.baseFilename if _file_handler is not None else LOG_FILE
+    if primary_log:
+        targets.append(primary_log)
+        log_dir = os.path.dirname(primary_log) or "."
+        base_name = os.path.basename(primary_log)
+        if os.path.isdir(log_dir):
+            for name in sorted(os.listdir(log_dir)):
+                if name.startswith(base_name + "."):
+                    targets.append(os.path.join(log_dir, name))
+
+    root_logger = logging.getLogger()
+    handlers_to_lock = [h for h in root_logger.handlers if isinstance(h, logging.Handler)]
+    if _file_handler is not None and _file_handler not in handlers_to_lock:
+        handlers_to_lock.append(_file_handler)
+
+    removed_backups = 0
+    errors: list[str] = []
+
+    logging._acquireLock()
+    for h in handlers_to_lock:
+        try:
+            h.acquire()
+        except Exception:
+            pass
+    try:
+        for path in targets:
+            if not os.path.exists(path):
+                continue
+            try:
+                if path == primary_log:
+                    with open(path, "w", encoding="utf-8"):
+                        pass
+                else:
+                    os.remove(path)
+                    removed_backups += 1
+            except OSError as exc:
+                errors.append(f"{os.path.basename(path)}: {exc}")
+    finally:
+        for h in reversed(handlers_to_lock):
+            try:
+                h.release()
+            except Exception:
+                pass
+        logging._releaseLock()
+
+    if errors:
+        return False, "; ".join(errors)
+    if removed_backups:
+        return True, f"error.log dikosongkan ({removed_backups} file rotasi dihapus)."
+    return True, "error.log berhasil dikosongkan."
 
 
 def retry_send_webhook():
@@ -134,12 +244,28 @@ def _headless_loop():
         logger.exception("Unexpected error in main loop")
 
 
+def _should_start_hidden() -> bool:
+    args = {a.strip().lower() for a in sys.argv[1:]}
+    if any(flag in args for flag in ("--show", "--visible", "/show", "/visible")):
+        return False
+    if any(flag in args for flag in ("--hidden", "--minimized", "/hidden", "/minimized")):
+        return True
+    # Default hidden saat startup/autostart (termasuk mode frozen / Windows startup)
+    if getattr(sys, "frozen", False) or os.getenv("NITGEN_AUTOSTART") == "1":
+        return True
+    return True
+
+
 def _run_gui():
     from src.gui import AppWindow
     from src.tray import create_tray_icon
 
-    start_hidden = "--hidden" in sys.argv
-    window = AppWindow(on_quit=lambda: stop_event.set(), start_hidden=start_hidden)
+    start_hidden = _should_start_hidden()
+    window = AppWindow(
+        on_quit=lambda: stop_event.set(),
+        start_hidden=start_hidden,
+        on_clear_log=clear_error_logs,
+    )
     icon = create_tray_icon(
         on_exit=lambda: window.root.after(0, window.quit),
         on_show=lambda: window.root.after(0, window.show),
@@ -186,6 +312,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if not acquire_single_instance():
+            sys.exit(0)
         DatabaseConnection.create_db()
         main()
     except KeyboardInterrupt:
@@ -193,4 +321,5 @@ if __name__ == "__main__":
     except Exception:
         logger.exception("Unexpected error")
     finally:
+        _release_single_instance()
         sys.exit(0)

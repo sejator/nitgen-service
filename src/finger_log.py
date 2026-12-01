@@ -38,9 +38,12 @@ class LogRow:
 		return json.dumps(data, separators=(',', ':'), sort_keys=True)
 
 
+PAGE_SIZE = 500
+
+
 class LogDB:
 	@staticmethod
-	def list_logs(start, end, pin, limit, ok_only=False):
+	def list_logs(start, end, pin, limit=PAGE_SIZE, ok_only=False, offset=0):
 		conn = None
 		try:
 			conn = DatabaseConnection.get_odbc_connection()
@@ -66,8 +69,10 @@ class LogDB:
 				like_p = '%' + p + '%'
 				where.append('(l.userid LIKE ? OR l.userid LIKE ? OR u.username LIKE ? OR u.employeeno LIKE ?)')
 				params.extend([like_p, like_p + '_____', like_p, like_p])
+			safe_offset = max(0, int(offset or 0))
+			fetch_top = safe_offset + int(limit)
 			sql = (
-				'SELECT TOP ' + str(int(limit)) + ' '
+				'SELECT TOP ' + str(fetch_top) + ' '
 				'l.logindex, l.logtime, l.userid, u.username, l.nodeid, '
 				'l.authresult, l.authtype, l.functionno '
 				'FROM NGAC_LOG l LEFT JOIN NGAC_USERINFO u ON l.userid = u.userid'
@@ -77,7 +82,7 @@ class LogDB:
 			sql += ' ORDER BY l.logtime DESC'
 			cur.execute(sql, params)
 			out = []
-			for r in cur.fetchall():
+			for r in cur.fetchall()[safe_offset:]:
 				raw_uid = str(r[2] or '')
 				logtime = r[1]
 				if hasattr(logtime, 'strftime'):
