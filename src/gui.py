@@ -668,13 +668,22 @@ class AppWindow(FingerTabMixin):
                 last_group = group
             ttk.Label(grid, text=label, style="FieldLabel.TLabel").grid(
                 row=row, column=0, sticky="w", padx=4, pady=3)
-            var = tk.StringVar(value=cur.get(key, ""))
-            self._env_vars[key] = (var, kind, secret)
             cell = ttk.Frame(grid, style="Bg.TFrame")
             cell.grid(row=row, column=1, sticky="ew", padx=4, pady=3)
             cell.columnconfigure(0, weight=1)
-            entry = ttk.Entry(cell, textvariable=var, show="*" if secret else "")
-            entry.grid(row=0, column=0, sticky="ew")
+            if kind == "bool":
+                default_bool = "True" if key in ("NOTIFY_RESTART", "NOTIFY_WEBHOOK_ERROR") else "False"
+                raw_val = (cur.get(key, default_bool) or default_bool).strip().lower()
+                bvar = tk.BooleanVar(value=raw_val in ("1", "true", "yes", "on"))
+                svar = tk.StringVar(value="True" if bvar.get() else "False")
+                bvar.trace_add("write", lambda *_, bv=bvar, sv=svar: sv.set("True" if bv.get() else "False"))
+                self._env_vars[key] = (svar, kind, secret)
+                _ModernCheck(cell, variable=bvar, text="Aktif", bg_color=BG).pack(side="left")
+            else:
+                var = tk.StringVar(value=cur.get(key, ""))
+                self._env_vars[key] = (var, kind, secret)
+                entry = ttk.Entry(cell, textvariable=var, show="*" if secret else "")
+                entry.grid(row=0, column=0, sticky="ew")
             if key in PATH_KEYS:
                 ttk.Button(cell, text="Pilih...", style="Action.TButton",
                            command=lambda v=var: self._pick_folder(v)).grid(

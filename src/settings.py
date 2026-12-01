@@ -10,12 +10,15 @@ ENV_FILE = os.path.join(app_data_dir(), ".env")
 
 # (key, label, kind, secret, group) -- kind: str|int|bool|csv
 ENV_FIELDS = [
-    ("DEBUG", "Debug (log verbose)", "bool", False, "Umum"),
     ("UI_THEME", "Tema UI (system/dark/light)", "str", False, "Umum"),
     ("WEBHOOK_URLS", "Webhook URLs (pisah koma)", "csv", False, "Webhook"),
     ("SECRET_KEY", "Secret key HMAC", "str", True, "Webhook"),
     ("TELEGRAM_TOKEN", "Telegram bot token", "str", True, "Telegram"),
     ("TELEGRAM_CHAT_ID", "Telegram chat id", "str", False, "Telegram"),
+    ("NOTIFY_RESTART", "Notif Telegram: Restart aplikasi", "bool", False, "Telegram"),
+    ("NOTIFY_ATTENDANCE", "Notif Telegram: Log absensi", "bool", False, "Telegram"),
+    ("NOTIFY_WEBHOOK_ERROR", "Notif Telegram: Error webhook", "bool", False, "Telegram"),
+    ("NOTIFY_COOLDOWN_SECONDS", "Cooldown anti-spam notif (detik)", "int", False, "Telegram"),
     ("MDB_PATH", "Path folder MDB", "str", False, "Database MDB"),
     ("MDB_FILE", "Nama file MDB", "str", False, "Database MDB"),
     ("MDB_PASS", "Password MDB", "str", True, "Database MDB"),

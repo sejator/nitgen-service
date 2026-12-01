@@ -3,6 +3,8 @@ import hashlib
 import json
 import logging
 import random
+import threading
+import time
 import requests
 from datetime import datetime, timedelta
 from src.database import DatabaseConnection
@@ -14,7 +16,10 @@ from src.config import (
     TELEGRAM_TOKEN,
     TELEGRAM_CHAT_ID,
     MAX_RETRY,
-    DEBUG,
+    NOTIFY_RESTART,
+    NOTIFY_ATTENDANCE,
+    NOTIFY_WEBHOOK_ERROR,
+    NOTIFY_COOLDOWN_SECONDS,
     BACKOFF_BASE,
     BACKOFF_MAX,
 )
@@ -28,6 +33,31 @@ BASE_HEADERS = {
 logger = logging.getLogger(__name__)
 
 
+_CATEGORY_FLAGS = {"restart": NOTIFY_RESTART, "attendance": NOTIFY_ATTENDANCE, "webhook_error": NOTIFY_WEBHOOK_ERROR}
+_SPAM_LOCK = threading.Lock()
+_SPAM_STATE = {}
+
+def _should_send_notification(category: str, dedup_key: str | None = None, cooldown_sec: int | None = None) -> tuple[bool, int]:
+    if not _CATEGORY_FLAGS.get(category, False):
+        return False, 0
+    cd = NOTIFY_COOLDOWN_SECONDS if cooldown_sec is None else max(0, int(cooldown_sec))
+    if cd <= 0 or not dedup_key:
+        return True, 0
+    now = time.monotonic()
+    key = f"{category}:{dedup_key}"
+    with _SPAM_LOCK:
+        st = _SPAM_STATE.get(key)
+        if st is None:
+            _SPAM_STATE[key] = {"last_sent": now, "suppressed": 0}
+            return True, 0
+        if now - st["last_sent"] < cd:
+            st["suppressed"] = int(st.get("suppressed", 0)) + 1
+            return False, 0
+        sup = int(st.get("suppressed", 0))
+        st["last_sent"] = now
+        st["suppressed"] = 0
+        return True, sup
+
 def _build_headers(signature: str, trace_id: str | None = None) -> dict:
     headers = dict(BASE_HEADERS)
     headers["X-Adms-Signature"] = signature
@@ -37,6 +67,18 @@ def _build_headers(signature: str, trace_id: str | None = None) -> dict:
 
 
 class WebhookSender:
+    @staticmethod
+    def send_notification(category: str, message: str, dedup_key: str | None = None, cooldown_sec: int | None = None) -> bool:
+        allowed, suppressed = _should_send_notification(category, dedup_key=dedup_key, cooldown_sec=cooldown_sec)
+        if not allowed:
+            return False
+        final_msg = str(message or "")
+        if suppressed > 0:
+            cd_val = NOTIFY_COOLDOWN_SECONDS if cooldown_sec is None else max(0, int(cooldown_sec))
+            final_msg = f"{final_msg}\n<i>(+{suppressed} kejadian serupa dalam {cd_val}s terakhir)</i>"
+        WebhookSender.send_to_telegram(final_msg)
+        return True
+
     @staticmethod
     def send_to_telegram(message):
         if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -82,16 +124,23 @@ class WebhookSender:
                 HealthMonitor.record_sent(True)
                 logger.info(f"Data berhasil di kirim ke {url}")
 
-                if DEBUG:
-                    WebhookSender.send_to_telegram(
-                        f"<b>WEBHOOK NITGEN</b>\n\n<pre>{payload}</pre>"
-                    )
+                WebhookSender.send_notification(
+                    "attendance",
+                    f"<b>WEBHOOK NITGEN</b>\n\n<pre>{payload}</pre>",
+                    dedup_key="attendance_sent",
+                    cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
+                )
             except requests.exceptions.RequestException as e:
                 HealthMonitor.record_sent(False)
                 logger.error(
                     f"[trace={trace_id}] Gagal mengirim data ke {url}: {e}"
                 )
                 WebhookSender.save_to_database(payload, signature, url, trace_id)
+                WebhookSender.send_notification(
+                    "webhook_error",
+                    f"<b>ERROR WEBHOOK NITGEN</b>\nURL: <code>{url}</code>\nTrace: <code>{trace_id or "-"}</code>\nError: <code>{e}</code>",
+                    dedup_key=f"send:{url}:{type(e).__name__}",
+                )
 
         TimestampManager.write_last_timestamp(latest_timestamp)
         logger.info(f"Timestamp terakhir disimpan: {latest_timestamp}")
@@ -110,6 +159,11 @@ class WebhookSender:
         if not WEBHOOK_URLS:
             for url in ("",):
                 WebhookSender.save_to_database(payload, signature, url, trace_id)
+                WebhookSender.send_notification(
+                    "webhook_error",
+                    f"<b>ERROR WEBHOOK NITGEN</b>\nURL: <code>{url}</code>\nTrace: <code>{trace_id or "-"}</code>\nError: <code>{e}</code>",
+                    dedup_key=f"send:{url}:{type(e).__name__}",
+                )
             return False
         all_ok = True
         for url in WEBHOOK_URLS:
@@ -122,10 +176,12 @@ class WebhookSender:
                 HealthMonitor.record_sent(True)
                 logger.info(f"Payload berhasil dikirim ke {url}")
 
-                if DEBUG:
-                    WebhookSender.send_to_telegram(
-                        f"<b>RESEND MANUAL NITGEN</b>\n\n<pre>{payload}</pre>"
-                    )
+                WebhookSender.send_notification(
+                    "attendance",
+                    f"<b>RESEND MANUAL NITGEN</b>\n\n<pre>{payload}</pre>",
+                    dedup_key="attendance_resend",
+                    cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
+                )
             except requests.exceptions.RequestException as e:
                 HealthMonitor.record_sent(False)
                 all_ok = False
@@ -133,6 +189,11 @@ class WebhookSender:
                     f"[trace={trace_id}] Gagal mengirim payload ke {url}: {e}"
                 )
                 WebhookSender.save_to_database(payload, signature, url, trace_id)
+                WebhookSender.send_notification(
+                    "webhook_error",
+                    f"<b>ERROR WEBHOOK NITGEN</b>\nURL: <code>{url}</code>\nTrace: <code>{trace_id or "-"}</code>\nError: <code>{e}</code>",
+                    dedup_key=f"send:{url}:{type(e).__name__}",
+                )
         return all_ok
 
     @staticmethod
@@ -267,10 +328,12 @@ class WebhookSender:
                     cursor.execute("DELETE FROM logs WHERE id = ?", (id,))
                     conn.commit()
 
-                    if DEBUG:
-                        WebhookSender.send_to_telegram(
-                            f"<b>RETRY WEBHOOK NITGEN</b>\n\n<pre>{payload}</pre>"
-                        )
+                    WebhookSender.send_notification(
+                        "attendance",
+                        f"<b>RETRY WEBHOOK NITGEN</b>\n\n<pre>{payload}</pre>",
+                        dedup_key="attendance_retry",
+                        cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
+                    )
 
                 except requests.exceptions.RequestException as e:
                     HealthMonitor.record_retry_failed()

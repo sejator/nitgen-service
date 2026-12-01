@@ -26,16 +26,35 @@ def resource_path(*parts: str) -> str:
     return os.path.join(base, *parts)
 
 
+def _is_writable_dir(dir_path: str) -> bool:
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+        probe = os.path.join(dir_path, ".write_test_" + str(os.getpid()))
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
 def app_data_dir() -> str:
     """Folder data runtime yang writable."""
+    candidates = []
     override = os.getenv("NITGEN_DATA_DIR")
     if override:
-        path = override
-    elif is_frozen():
-        # Pakai ProgramData agar konsisten untuk semua user
-        base = os.getenv("PROGRAMDATA") or os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
-        path = os.path.join(base, APP_SLUG)
+        candidates.append(override)
+    if is_frozen():
+        for env_key in ("PROGRAMDATA", "LOCALAPPDATA"):
+            val = os.getenv(env_key)
+            if val:
+                candidates.append(os.path.join(val, APP_SLUG))
+        candidates.append(os.path.join(os.path.expanduser("~"), "AppData", "Local", APP_SLUG))
     else:
-        path = os.getcwd()
-    os.makedirs(path, exist_ok=True)
-    return path
+        candidates.append(os.getcwd())
+    for cand in candidates:
+        if _is_writable_dir(cand):
+            return cand
+    fallback = os.path.join(os.path.expanduser("~"), APP_SLUG)
+    os.makedirs(fallback, exist_ok=True)
+    return fallback

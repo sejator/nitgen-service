@@ -19,7 +19,6 @@ def _get_str(name: str, default: str = "") -> str:
     return value if value else default
 
 
-DEBUG = _get_str("DEBUG", "False").lower() == "true"
 # Webhook and Telegram configurations
 _webhook_raw = _get_str("WEBHOOK_URLS")
 WEBHOOK_URLS = [u.strip() for u in _webhook_raw.split(",") if u.strip()]
@@ -44,6 +43,10 @@ def _get_int(name: str, default: int) -> int:
 
 
 MAX_RETRY = _get_int("MAX_RETRY", 3)
+NOTIFY_RESTART = _get_str("NOTIFY_RESTART", "True").lower() in ("1", "true", "yes", "on")
+NOTIFY_ATTENDANCE = _get_str("NOTIFY_ATTENDANCE", "False").lower() in ("1", "true", "yes", "on")
+NOTIFY_WEBHOOK_ERROR = _get_str("NOTIFY_WEBHOOK_ERROR", "True").lower() in ("1", "true", "yes", "on")
+NOTIFY_COOLDOWN_SECONDS = _get_int("NOTIFY_COOLDOWN_SECONDS", 300)
 POLL_INTERVAL = _get_int("POLL_INTERVAL", 20)
 RETRY_INTERVAL = _get_int("RETRY_INTERVAL", 60)
 

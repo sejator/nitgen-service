@@ -4,12 +4,10 @@
 .venv/
 venv/
 env.bak/
-
 # === Rahasia (JANGAN di-commit) ===
 .env
 *.env.local
 *.env.production
-
 # === Python ===
 __pycache__/
 *.py[cod]
@@ -17,7 +15,6 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-
 # === Runtime logs & data (mode dev) ===
 *.log
 error.log
@@ -28,15 +25,15 @@ finger_log.db
 finger_log.db-wal
 finger_log.db-shm
 db/
-
 # === Build artifacts ===
 build/
 dist/
 *.spec
 # spec proyek ini WAJIB di-commit agar build reproducible
 !NitgenServiceGateway.spec
-
 # === OS ===
 Thumbs.db
 .DS_Store
 desktop.ini
+runtime/
+*.iss.bak

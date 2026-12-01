@@ -11,7 +11,7 @@ from logging.handlers import RotatingFileHandler
 
 from src.webhook import WebhookSender
 from src.database import DatabaseConnection
-from src.config import DEBUG, POLL_INTERVAL, RETRY_INTERVAL
+from src.config import POLL_INTERVAL, RETRY_INTERVAL
 from src.fingerprint_handler import FingerprintHandler
 from src.timestamp import TimestampManager
 from src.health import HealthMonitor
@@ -19,12 +19,17 @@ from src.health_server import HealthServer
 from src.heartbeat import heartbeat_loop
 from src.paths import APP_NAME, app_data_dir
 
-LOG_FILE = None if DEBUG else os.path.join(app_data_dir(), "error.log")
-LOG_LEVEL = logging.DEBUG if DEBUG else logging.ERROR
+LOG_FILE = os.path.join(app_data_dir(), "error.log")
+LOG_LEVEL = logging.ERROR
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 
 if LOG_FILE:
-    handler = RotatingFileHandler(LOG_FILE, maxBytes=10**6, backupCount=3)
+    try:
+        handler = RotatingFileHandler(LOG_FILE, maxBytes=10**6, backupCount=3)
+    except OSError:
+        fallback_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), slug)
+        os.makedirs(fallback_dir, exist_ok=True)
+        handler = RotatingFileHandler(os.path.join(fallback_dir, "error.log"), maxBytes=10**6, backupCount=3)
     logging.basicConfig(handlers=[handler], level=LOG_LEVEL, format=LOG_FORMAT)
 else:
     logging.basicConfig(level=LOG_LEVEL, format=LOG_FORMAT)
@@ -88,8 +93,10 @@ def log_service_info():
         indent=2,
     )
     logger.info(service_info)
-    WebhookSender.send_to_telegram(
-        f"<b>NITGEN SERVICE GATEWAY</b>\n\n<pre>{service_info}</pre>"
+    WebhookSender.send_notification(
+        "restart",
+        f"<b>NITGEN SERVICE GATEWAY</b>\n\n<pre>{service_info}</pre>",
+        dedup_key="service_restart",
     )
 
 

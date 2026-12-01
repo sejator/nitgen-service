@@ -1,35 +1,60 @@
-# Nitgen Service Gateway - konfigurasi (contoh / dummy)
-# Salin file ini ke C:\ProgramData\NitgenServiceGateway\.env lalu sesuaikan.
+# Nitgen Service Gateway - Contoh Konfigurasi
+# Salin ke .env dan sesuaikan nilai sebelum menjalankan aplikasi.
 
-# Umum
-DEBUG=True
+# === Umum ===
+# Tema UI (system/dark/light) (str)
 UI_THEME=system
 
-# Webhook
+# === Webhook ===
+# Webhook URLs (pisah koma) (csv)
 WEBHOOK_URLS=https://example1.com/webhook,https://example2.com/webhook
+# Secret key HMAC (str)
 SECRET_KEY=ubah-dengan-secret-hmac-anda
 
-# Telegram
+# === Telegram ===
+# Telegram bot token (str)
 TELEGRAM_TOKEN=123456789:AAExampleTokenExampleTokenExample
+# Telegram chat id (str)
 TELEGRAM_CHAT_ID=-1000000000000
+# Notif Telegram: Restart aplikasi (bool)
+NOTIFY_RESTART=True
+# Notif Telegram: Log absensi (bool)
+NOTIFY_ATTENDANCE=False
+# Notif Telegram: Error webhook (bool)
+NOTIFY_WEBHOOK_ERROR=True
+# Cooldown anti-spam notif (detik) (int)
+NOTIFY_COOLDOWN_SECONDS=300
 
-# Database MDB
+# === Database MDB ===
+# Path folder MDB (str)
 MDB_PATH="D:/path/ke/folder/mdb/"
+# Nama file MDB (str)
 MDB_FILE=NITGENDBAC.mdb
+# Password MDB (str)
 MDB_PASS=password_mdb
 
-# Polling
+# === Polling ===
+# Interval poll (detik) (int)
 POLL_INTERVAL=20
+# Interval retry (detik) (int)
 RETRY_INTERVAL=60
+# Max retry per item (int)
 MAX_RETRY=3
+# Backoff base (detik) (int)
 BACKOFF_BASE=15
+# Backoff max (detik) (int)
 BACKOFF_MAX=3600
 
-# Health
+# === Health ===
+# Health host (str)
 HEALTH_HOST=127.0.0.1
+# Health port (int)
 HEALTH_PORT=8787
+# Stale threshold (detik) (int)
 HEALTH_STALE_SECONDS=120
+# Ambang error beruntun (int)
 HEALTH_ERROR_THRESHOLD=3
 
-# Heartbeat
+# === Heartbeat ===
+# Heartbeat Telegram (detik, 0=off) (int)
 HEARTBEAT_INTERVAL=1800

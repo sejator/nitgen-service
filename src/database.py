@@ -23,12 +23,25 @@ class DatabaseConnection:
             raise
 
     @staticmethod
+    def resolve_access_driver() -> str:
+        drivers = [d for d in pyodbc.drivers() if "Microsoft Access Driver" in d]
+        for preferred in ("Microsoft Access Driver (*.mdb, *.accdb)", "Microsoft Access Driver (*.mdb)"):
+            if preferred in drivers:
+                return preferred
+        if drivers:
+            return drivers[0]
+        raise pyodbc.Error("Driver ODBC Microsoft Access (ACE/Jet) tidak ditemukan di sistem.")
+
+    @staticmethod
     def get_odbc_connection():
         try:
-            conn = pyodbc.connect(
-                f"DRIVER={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={MDB_FILE};PWD={MDB_PASS}"
-            )
-            return conn
+            if not MDB_FILE or not os.path.exists(MDB_FILE):
+                raise pyodbc.Error(f"File database MDB tidak ditemukan: {MDB_FILE}")
+            driver = DatabaseConnection.resolve_access_driver()
+            parts = [f"DRIVER={{{driver}}}", f"DBQ={os.path.abspath(MDB_FILE)}"]
+            if MDB_PASS:
+                parts.append(f"PWD={MDB_PASS}")
+            return pyodbc.connect(";".join(parts), autocommit=True)
         except pyodbc.Error as e:
             logger.error(f"Gagal koneksi ke database ODBC: {e}")
             raise
