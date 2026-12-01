@@ -1,20 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_submodules
 
-from PyInstaller.utils.hooks import collect_data_files
-
-hiddenimports = ['pyodbc', 'dotenv', 'pystray', 'tkcalendar', 'babel']
+hiddenimports = ['pyodbc', 'dotenv', 'pystray', 'tkcalendar']
 hiddenimports += collect_submodules('pyodbc')
-hiddenimports += collect_submodules('babel')
-datas = [('assets', 'assets')]
-datas += collect_data_files('tkcalendar')
 
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=datas,
+    datas=[('assets', 'assets')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

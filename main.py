@@ -131,7 +131,8 @@ def _run_gui():
     from src.gui import AppWindow
     from src.tray import create_tray_icon
 
-    window = AppWindow(on_quit=lambda: stop_event.set())
+    start_hidden = "--hidden" in sys.argv
+    window = AppWindow(on_quit=lambda: stop_event.set(), start_hidden=start_hidden)
     icon = create_tray_icon(
         on_exit=lambda: window.root.after(0, window.quit),
         on_show=lambda: window.root.after(0, window.show),

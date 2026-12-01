@@ -8,7 +8,7 @@ Aplikasi Windows untuk membaca data fingerprint dari database MDB (Access) dan m
 - Kirim ke webhook dengan signature HMAC-SHA256 + trace-id
 - Antrean retry di SQLite dengan exponential backoff + jitter
 - GUI desktop modern (4 tab: Dashboard, Settings, Database, Query)
-- Query data antrean berdasarkan rentang tanggal + NIP/PIN dengan kirim ulang langsung
+- Tab Query membaca log absensi langsung dari MDB (NGAC_LOG) berdasarkan rentang tanggal + NIP/PIN, lalu bisa dikirim ulang ke webhook (gagal otomatis masuk antrean retry)
 - Export / Import konfigurasi (.env)
 - System tray (sembunyikan/keluarkan aplikasi)
 - Health endpoint HTTP di localhost:8787 (/health, /ready, /metrics Prometheus)

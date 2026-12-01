@@ -9,15 +9,18 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import uuid
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import winreg
 
 from src.config import DATABASE_SQLITE, HEALTH_PORT
 from src.health import HealthMonitor
 from src.paths import APP_NAME, app_data_dir, resource_path
 from src.settings import ENV_FIELDS, export_env, import_env, read_env, write_env
 from src.webhook import WebhookSender
-from src.finger_db import FingerDB
+from src.finger_db import FingerDB, describe_authtype
+from src.finger_log import LogDB
 from src.gui_finger import FingerTabMixin
 
 try:
@@ -46,18 +49,58 @@ def _blend(c1: str, c2: str, t: float) -> str:
     return _rgb_to_hex(tuple(a[i] + (b[i] - a[i]) * t for i in range(3)))
 
 
+_DT_INPUT_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d",
+    "%d-%m-%Y %H:%M:%S",
+    "%d-%m-%Y %H:%M",
+    "%d-%m-%Y",
+    "%d/%m/%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y",
+    "%m/%d/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M",
+    "%m/%d/%Y",
+)
+
+
+def _parse_dt(value: str):
+    """Parse string tanggal dengan banyak format. Return datetime|None."""
+    v = (value or "").strip()
+    if not v:
+        return None
+    v = v.replace("T", " ")
+    for fmt in _DT_INPUT_FORMATS:
+        try:
+            return _dt.datetime.strptime(v, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def _norm_dt(value: str, is_start: bool) -> str:
+    """Normalisasi input tanggal menjadi format ISO MySQL (YYYY-MM-DD HH:MM:SS).
+
+    Mengembalikan "" jika input kosong atau tidak bisa diparse (agar query
+    tidak memfilter dengan string yang salah).
+    """
     v = (value or "").strip()
     if not v:
         return ""
-    if len(v) == 10 and v[4] == "-" and v[7] == "-":
-        return v + (" 00:00:00" if is_start else " 23:59:59")
-    if len(v) == 16 and v[10] in (" ", "T"):
-        v = v.replace("T", " ")
-        return v + (":00" if is_start else ":59")
-    if len(v) == 19 and v[10] == "T":
-        return v.replace("T", " ")
-    return v
+    dt = _parse_dt(v)
+    if dt is None:
+        return ""
+    # jika user hanya isi tanggal (tanpa jam), beri jam batas
+    has_time = any(c in v for c in (":",)) or " " in v or "T" in v
+    if not has_time:
+        dt = dt.replace(hour=0 if is_start else 23,
+                        minute=0 if is_start else 59,
+                        second=0 if is_start else 59)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 from src import theme
 
@@ -105,6 +148,43 @@ STATE_MAP = {
 }
 
 
+def is_autostart_enabled() -> bool:
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ)
+        try:
+            winreg.QueryValueEx(key, APP_NAME)
+            winreg.CloseKey(key)
+            return True
+        except FileNotFoundError:
+            winreg.CloseKey(key)
+            return False
+    except Exception:
+        return False
+
+
+def set_autostart(enable: bool) -> bool:
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
+        if enable:
+            if getattr(sys, "frozen", False):
+                cmd = f'"{sys.executable}" --hidden'
+            else:
+                base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                script = os.path.join(base, "main.py")
+                cmd = f'"{sys.executable}" "{script}" --hidden'
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+        winreg.CloseKey(key)
+        return True
+    except Exception:
+        logger.exception("Gagal mengubah pengaturan autostart")
+        return False
+
+
 def _fmt_age(seconds) -> str:
     if seconds is None:
         return "-"
@@ -117,7 +197,7 @@ def _fmt_age(seconds) -> str:
 
 
 class AppWindow(FingerTabMixin):
-    def __init__(self, on_quit):
+    def __init__(self, on_quit, start_hidden=False):
         self._on_quit = on_quit
         self._theme_pref = theme.get_pref()
         _apply_palette(theme.resolve(self._theme_pref))
@@ -143,6 +223,8 @@ class AppWindow(FingerTabMixin):
         self._style()
         self._build()
         self._tick()
+        if start_hidden:
+            self.hide()
 
     def _style(self):
         s = ttk.Style()
@@ -414,6 +496,17 @@ class AppWindow(FingerTabMixin):
                            command=lambda v=var: self._pick_folder(v)).grid(
                     row=0, column=1, padx=(8, 0))
             row += 1
+        ttk.Label(grid, text="SISTEM", style="Group.TLabel").grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(12, 4), padx=4)
+        row += 1
+        ttk.Label(grid, text="Jalankan saat Windows menyala (tray)", style="FieldLabel.TLabel").grid(
+            row=row, column=0, sticky="w", padx=4, pady=3)
+        cell = ttk.Frame(grid, style="Bg.TFrame")
+        cell.grid(row=row, column=1, sticky="ew", padx=4, pady=3)
+        self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        ttk.Checkbutton(cell, variable=self._autostart_var, command=self._toggle_autostart).pack(side="left")
+        row += 1
+
         bar = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 12, 4, 6))
         bar.pack(fill="x", side="bottom")
         ttk.Button(bar, text="Simpan", style="Primary.TButton", command=self._save_env).pack(side="left")
@@ -422,6 +515,14 @@ class AppWindow(FingerTabMixin):
         ttk.Button(bar, text="Import...", style="Action.TButton", command=self._import_env).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Restart Aplikasi", style="Danger.TButton", command=self._restart_app).pack(side="right")
         ttk.Label(bar, text="Perubahan konfigurasi butuh restart.", style="Sub.TLabel").pack(side="left", padx=(12, 0))
+
+    def _toggle_autostart(self):
+        enable = self._autostart_var.get()
+        if set_autostart(enable):
+            logger.info(f"Autostart Windows: {'Aktif' if enable else 'Nonaktif'}")
+        else:
+            messagebox.showerror("Error", "Gagal mengubah pengaturan autostart di registry.")
+            self._autostart_var.set(not enable)
 
     def _pick_folder(self, var):
         initial = var.get().strip()
@@ -591,7 +692,12 @@ class AppWindow(FingerTabMixin):
                 f.write(f"start \"\" {target}\r\n")
                 f.write('del "%~f0"\r\n')
             flags = 0x08000000  # CREATE_NO_WINDOW
-            subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+            env = os.environ.copy()
+            for k in list(env.keys()):
+                if k.startswith("_PYI") or k.startswith("_MEI"):
+                    env.pop(k, None)
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+            subprocess.Popen(["cmd", "/c", bat], env=env, creationflags=flags, close_fds=True)
             logger.info("Restart dijadwalkan; menunggu proses lama & port bebas.")
         except Exception:
             logger.exception("Gagal menjadwalkan restart")
@@ -721,6 +827,7 @@ class AppWindow(FingerTabMixin):
             self._open_folder()
 
     def _build_query(self, parent):
+        self._q_rows = {}
         wrap = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
         wrap.pack(fill="both", expand=True)
         form = ttk.Frame(wrap, style="Card.TFrame", padding=(16, 12))
@@ -730,6 +837,7 @@ class AppWindow(FingerTabMixin):
         self._q_from = tk.StringVar()
         self._q_to = tk.StringVar()
         self._q_pin = tk.StringVar()
+        self._q_ok_only = tk.BooleanVar(value=False)
         ttk.Label(form, text="Dari tanggal", style="CardLabel.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6), padx=(0, 8))
         ttk.Label(form, text="Sampai tanggal", style="CardLabel.TLabel").grid(row=0, column=2, sticky="w", pady=(0, 6), padx=(0, 8))
         if DateEntry is not None:
@@ -754,7 +862,10 @@ class AppWindow(FingerTabMixin):
                 pass
             ttk.Button(form, text="Hari Ini", style="Action.TButton",
                        command=self._set_today_range).grid(
-                row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+                row=2, column=0, sticky="w", pady=(4, 0))
+            ttk.Checkbutton(form, text="Hanya yang OK", variable=self._q_ok_only,
+                            command=self._run_query).grid(
+                row=2, column=1, sticky="w", pady=(4, 0), padx=(8, 0))
         else:
             ttk.Entry(form, textvariable=self._q_from).grid(row=0, column=1, sticky="ew", pady=(0, 6), padx=(0, 16))
             ttk.Entry(form, textvariable=self._q_to).grid(row=0, column=3, sticky="ew", pady=(0, 6))
@@ -765,16 +876,18 @@ class AppWindow(FingerTabMixin):
         ttk.Button(bar, text="Cari", style="Primary.TButton", command=self._run_query).pack(side="left")
         ttk.Button(bar, text="Reset", style="Action.TButton", command=self._reset_query).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Kirim Ulang Terpilih", style="Action.TButton", command=self._retry_query_selected).pack(side="left", padx=(8, 0))
-        self._q_info = tk.StringVar(value="Isi filter lalu klik Cari. Kosongkan untuk melihat data terbaru.")
+        ttk.Button(bar, text='Kirim Semua', style='Action.TButton', command=self._retry_query_all).pack(side='left', padx=(8, 0))
+        self._q_info = tk.StringVar(value="Isi filter lalu klik Cari untuk memuat log absensi dari MDB. Kosongkan filter untuk 500 log terbaru.")
         self._q_info_lbl = tk.Label(
             wrap, textvariable=self._q_info, bg=BG, fg=DIM,
             font=("Segoe UI", 9), padx=8, pady=4, anchor="w",
         )
         self._q_info_lbl.pack(fill="x", pady=(8, 0))
         cols = (
-            ("id", "ID", 50), ("etime", "Waktu Data", 140), ("pin", "PIN", 100),
-            ("retry", "Retry", 50), ("next", "Next Attempt", 140),
-            ("url", "Webhook URL", 220), ("trace", "Trace", 100),
+        ('logindex', 'Log ID', 80), ('etime', 'Waktu Data', 145),
+        ('pin', 'PIN', 90), ('nama', 'Nama', 160), ('nodeid', 'Node', 60),
+        ('status', 'Status', 85), ('verifikasi', 'Verifikasi', 105),
+        ('workcode', 'Workcode', 80),
         )
         tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings", height=18, selectmode="extended")
         for c, t, w in cols:
@@ -785,6 +898,7 @@ class AppWindow(FingerTabMixin):
         tree.pack(side="left", fill="both", expand=True, pady=(8, 0))
         scroll.pack(side="right", fill="y", pady=(8, 0))
         self._q_tree = tree
+        tree.bind('<Double-1>', lambda e: self._retry_query_selected())
 
     def _tick(self):
         try:
@@ -835,76 +949,129 @@ class AppWindow(FingerTabMixin):
                 self._err_lbl.pack_forget()
 
     def _run_query(self):
-        where = []
-        params = []
         start = _norm_dt(self._q_from.get(), True)
         end = _norm_dt(self._q_to.get(), False)
-        if start:
-            where.append("event_time >= ?")
-            params.append(start)
-        if end:
-            where.append("event_time <= ?")
-            params.append(end)
         pin = self._q_pin.get().strip()
-        if pin:
-            where.append("pin LIKE ?")
-            params.append("%" + pin + "%")
-        sql = (
-            "SELECT id, event_time, pin, retry_count, next_attempt_at, "
-            "webhook_url, trace_id FROM logs"
-        )
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT 500"
-        try:
-            conn = sqlite3.connect(DATABASE_SQLITE, timeout=5)
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-            conn.close()
-        except Exception as e:
-            self._q_info.set("Gagal query: " + str(e))
-            return
-        for item in self._q_tree.get_children():
-            self._q_tree.delete(item)
-        for row in rows:
-            vals = [(x if x not in (None, "") else "-") for x in row]
-            self._q_tree.insert("", "end", values=vals)
-        msg = f"{len(rows)} baris ditemukan (maks. 500)."
-        self._q_info.set(msg)
-        self._flash_widget(getattr(self, "_q_info_lbl", None))
+        self._q_info.set('Memuat log absensi dari MDB...')
+        self._flash_widget(getattr(self, '_q_info_lbl', None), cycles=4)
+
+        def worker():
+            try:
+                rows = LogDB.list_logs(start=start, end=end, pin=pin, limit=500, ok_only=bool(self._q_ok_only.get()))
+                err = None
+            except Exception as e:
+                rows = []
+                err = str(e)
+
+            def done():
+                if err:
+                    self._q_info.set('Gagal membaca MDB: ' + err)
+                    return
+                for item in self._q_tree.get_children():
+                    self._q_tree.delete(item)
+                self._q_rows = {}
+                for row in rows:
+                    iid = row.logindex or (row.waktu + '|' + row.raw_userid)
+                    self._q_rows[iid] = row
+                    if row.status == 0:
+                        status = 'OK'
+                    else:
+                        status = 'Gagal (' + str(row.status) + ')'
+                    self._q_tree.insert('', 'end', iid=iid, values=(row.logindex or '-', row.waktu, row.pin, row.nama or '-', row.nodeid, status, describe_authtype(row.verifikasi), row.workcode))
+                if not rows:
+                    msg = 'Tidak ada log yang cocok. Longgarkan rentang tanggal atau kosongkan PIN.'
+                else:
+                    msg = str(len(rows)) + ' log ditampilkan (terbaru dulu). Pilih baris lalu klik Kirim Ulang Terpilih.'
+                self._q_info.set(msg)
+                self._flash_widget(getattr(self, '_q_info_lbl', None))
+
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name='mdb-query').start()
 
     def _set_today_range(self):
-        today = _dt.date.today().strftime("%Y-%m-%d")
+        today = _dt.date.today().strftime('%Y-%m-%d')
         self._q_from.set(today)
         self._q_to.set(today)
 
     def _reset_query(self):
-        self._q_from.set("")
-        self._q_to.set("")
-        self._q_pin.set("")
-        if DateEntry is not None:
-            for dp in (getattr(self, "_q_from_dp", None), getattr(self, "_q_to_dp", None)):
-                if dp is not None:
-                    try:
-                        dp.delete(0, "end")
-                    except Exception:
-                        pass
+        self._q_from.set('')
+        self._q_to.set('')
+        self._q_pin.set('')
+        self._q_ok_only.set(False)
+        for dp in (getattr(self, '_q_from_dp', None), getattr(self, '_q_to_dp', None)):
+            if dp is not None:
+                try:
+                    dp.delete(0, 'end')
+                except Exception:
+                    pass
         self._run_query()
 
     def _retry_query_selected(self):
-        ids = []
-        for item in self._q_tree.selection():
-            vals = self._q_tree.item(item, "values")
-            if vals:
+        rows = []
+        for iid in self._q_tree.selection():
+            row = getattr(self, '_q_rows', {}).get(iid)
+            if row is not None:
+                rows.append(row)
+        if not rows:
+            messagebox.showinfo('Kirim Ulang', 'Pilih satu atau lebih baris log di tabel dulu.')
+            return
+        self._resend_query_rows(rows)
+
+    def _retry_query_all(self):
+        rows = list(getattr(self, '_q_rows', {}).values())
+        if not rows:
+            messagebox.showinfo('Kirim Ulang', 'Tidak ada baris pada tabel. Klik Cari dulu.')
+            return
+        self._resend_query_rows(rows)
+
+    def _resend_query_rows(self, rows):
+        msg = 'Kirim ulang ' + str(len(rows)) + ' log absensi ke webhook terdaftar?'
+        if not messagebox.askyesno('Kirim Ulang', msg):
+            return
+        self._q_info.set('Mengirim ulang ' + str(len(rows)) + ' log...')
+
+        def worker():
+            ok = 0
+            fail = 0
+            for row in rows:
                 try:
-                    ids.append(int(vals[0]))
+                    payload = row.to_payload()
+                    trace = uuid.uuid4().hex[:12]
+                    if WebhookSender.send_payload(payload, trace_id=trace):
+                        ok += 1
+                    else:
+                        fail += 1
+                except Exception:
+                    logger.exception('Kirim ulang log MDB gagal')
+                    fail += 1
+
+            def done():
+                extra = ''
+                if fail:
+                    extra = ' Yang gagal masuk antrean retry background.'
+                res = 'Selesai. Berhasil: ' + str(ok) + ', Gagal: ' + str(fail) + '.' + extra
+                messagebox.showinfo('Kirim Ulang', res)
+                self._q_info.set(res)
+                try:
+                    self._load_db()
                 except Exception:
                     pass
-        if not ids:
-            messagebox.showinfo("Kirim Ulang", "Pilih satu atau lebih baris di tabel dulu.")
-            return
-        self._retry_ids(ids, source="query")
+                try:
+                    self._run_query()
+                except Exception:
+                    pass
+
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name='mdb-resend').start()
+
 
     def _open_log(self):
         p = os.path.join(app_data_dir(), "error.log")

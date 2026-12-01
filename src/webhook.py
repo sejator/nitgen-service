@@ -39,17 +39,34 @@ def _build_headers(signature: str, trace_id: str | None = None) -> dict:
 class WebhookSender:
     @staticmethod
     def send_to_telegram(message):
-        telegram_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        payload = {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
-            "parse_mode": "html",
-        }
-        try:
-            response = requests.post(telegram_url, data=payload, timeout=30)
-            response.raise_for_status()
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Gagal mengirim data ke Telegram: {e}")
+        if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+            logger.warning('Telegram dilewati: token atau chat id kosong')
+            return
+        url = 'https://api.telegram.org/bot' + TELEGRAM_TOKEN + '/sendMessage'
+        text = str(message or '')
+        if len(text) > 3900:
+            text = text[:3900] + ' ... (pesan dipotong)'
+        base = dict(chat_id=TELEGRAM_CHAT_ID, text=text)
+        base['disable_web_page_preview'] = True
+        attempts = [dict(base, parse_mode='HTML'), dict(base)]
+        last = 'unknown'
+        for i, data in enumerate(attempts):
+            try:
+                resp = requests.post(url, data=data, timeout=30)
+            except requests.exceptions.RequestException as e:
+                last = str(e)
+                break
+            if resp.status_code == 200:
+                return
+            try:
+                desc = str(resp.json().get('description') or '')
+            except Exception:
+                desc = (resp.text or '')[:200]
+            last = str(resp.status_code) + ' ' + desc
+            if resp.status_code == 400 and 'parse' in desc.lower() and i == 0:
+                continue
+            break
+        logger.error('Gagal mengirim data ke Telegram: ' + last)
 
     @staticmethod
     def send_to_webhook(payload, latest_timestamp, trace_id=None):
@@ -78,6 +95,45 @@ class WebhookSender:
 
         TimestampManager.write_last_timestamp(latest_timestamp)
         logger.info(f"Timestamp terakhir disimpan: {latest_timestamp}")
+
+    @staticmethod
+    def send_payload(payload: str, trace_id: str | None = None) -> bool:
+        """Kirim payload ke semua webhook TANPA mengubah watermark timestamp.
+
+        Dipakai untuk kirim ulang manual dari tab Query (data MDB).
+        Payload yang gagal otomatis masuk ke antrean SQLite untuk retry
+        berikutnya. Return True bila semua URL berhasil.
+        """
+        signature = hmac.new(
+            SECRET_KEY.encode(), payload.encode(), hashlib.sha256
+        ).hexdigest()
+        if not WEBHOOK_URLS:
+            for url in ("",):
+                WebhookSender.save_to_database(payload, signature, url, trace_id)
+            return False
+        all_ok = True
+        for url in WEBHOOK_URLS:
+            headers = _build_headers(signature, trace_id)
+            try:
+                response = requests.post(
+                    url, data=payload, headers=headers, timeout=30
+                )
+                response.raise_for_status()
+                HealthMonitor.record_sent(True)
+                logger.info(f"Payload berhasil dikirim ke {url}")
+
+                if DEBUG:
+                    WebhookSender.send_to_telegram(
+                        f"<b>RESEND MANUAL NITGEN</b>\n\n<pre>{payload}</pre>"
+                    )
+            except requests.exceptions.RequestException as e:
+                HealthMonitor.record_sent(False)
+                all_ok = False
+                logger.error(
+                    f"[trace={trace_id}] Gagal mengirim payload ke {url}: {e}"
+                )
+                WebhookSender.save_to_database(payload, signature, url, trace_id)
+        return all_ok
 
     @staticmethod
     def save_to_database(payload, signature, webhook_url, trace_id=None):

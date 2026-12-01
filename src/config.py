@@ -34,8 +34,11 @@ MDB_PATH = _get_str("MDB_PATH")
 MDB_FILE = os.path.join(MDB_PATH, _get_str("MDB_FILE"))
 MDB_PASS = _get_str("MDB_PASS")
 def _get_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
     try:
-        return int(os.getenv(name, default))
+        return int(raw.strip())
     except (TypeError, ValueError):
         return default
 
