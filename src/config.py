@@ -43,6 +43,9 @@ def _get_int(name: str, default: int) -> int:
 
 
 MAX_RETRY = _get_int("MAX_RETRY", 3)
+# Mode pengiriman webhook: "all" (kirim ke semua URL) atau "failover"
+# (coba URL berikutnya hanya jika URL sebelumnya gagal).
+WEBHOOK_MODE = _get_str("WEBHOOK_MODE", "all").lower()
 NOTIFY_RESTART = _get_str("NOTIFY_RESTART", "True").lower() in ("1", "true", "yes", "on")
 NOTIFY_ATTENDANCE = _get_str("NOTIFY_ATTENDANCE", "False").lower() in ("1", "true", "yes", "on")
 NOTIFY_WEBHOOK_ERROR = _get_str("NOTIFY_WEBHOOK_ERROR", "True").lower() in ("1", "true", "yes", "on")

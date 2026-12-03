@@ -23,6 +23,7 @@ from src.config import (
     NOTIFY_COOLDOWN_SECONDS,
     BACKOFF_BASE,
     BACKOFF_MAX,
+    WEBHOOK_MODE,
 )
 
 BASE_HEADERS = {
@@ -59,11 +60,31 @@ def _should_send_notification(category: str, dedup_key: str | None = None, coold
         st["suppressed"] = 0
         return True, sup
 
-def _build_headers(signature: str, trace_id: str | None = None) -> dict:
+def build_idempotency_key(
+    payload: str, webhook_url: str = "", logindex: object = None
+) -> str:
+    """Bentuk kunci idempotency deterministik tanpa mengubah format payload."""
+    payload_str = str(payload or "")
+    url_str = str(webhook_url or "")
+    payload_digest = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+    url_digest = hashlib.sha256(url_str.encode("utf-8")).hexdigest()[:12]
+    log_idx_str = str(logindex).strip() if logindex is not None and str(logindex).strip() != "" else ""
+    if log_idx_str:
+        return f"log:{log_idx_str}:{payload_digest[:16]}:{url_digest}"
+    return f"evt:{payload_digest}:{url_digest}"
+
+
+def _build_headers(
+    signature: str,
+    trace_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict:
     headers = dict(BASE_HEADERS)
     headers["X-Adms-Signature"] = signature
     if trace_id:
         headers["X-Trace-Id"] = trace_id
+    if idempotency_key:
+        headers["X-Idempotency-Key"] = idempotency_key
     return headers
 
 
@@ -134,42 +155,22 @@ class WebhookSender:
         logger.error('Gagal mengirim data ke Telegram: ' + last)
 
     @staticmethod
-    def send_to_webhook(payload, latest_timestamp, trace_id=None):
+    def send_to_webhook(payload, latest_timestamp, trace_id=None, logindex=None):
         signature = hmac.new(
             SECRET_KEY.encode(), payload.encode(), hashlib.sha256
         ).hexdigest()
-
-        for url in WEBHOOK_URLS:
-            headers = _build_headers(signature, trace_id)
-            try:
-                response = requests.post(url, data=payload, headers=headers, timeout=30)
-                response.raise_for_status()
-                HealthMonitor.record_sent(True)
-                logger.info(f"Data berhasil di kirim ke {url}")
-
-                WebhookSender.send_notification(
-                    "attendance",
-                    _format_payload_message("WEBHOOK NITGEN", payload),
-                    dedup_key="attendance_sent",
-                    cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
-                )
-            except requests.exceptions.RequestException as e:
-                HealthMonitor.record_sent(False)
-                logger.error(
-                    f"[trace={trace_id}] Gagal mengirim data ke {url}: {e}"
-                )
-                WebhookSender.save_to_database(payload, signature, url, trace_id)
-                WebhookSender.send_notification(
-                    "webhook_error",
-                    _format_error_message(url, trace_id, e),
-                    dedup_key=f"send:{url}:{type(e).__name__}",
-                )
-
-        TimestampManager.write_last_timestamp(latest_timestamp)
-        logger.info(f"Timestamp terakhir disimpan: {latest_timestamp}")
+        _dispatch_payload(
+            payload,
+            signature,
+            trace_id,
+            logindex,
+            notify_title="WEBHOOK NITGEN",
+            notify_dedup="attendance_sent",
+        )
+        logger.info(f"Batch webhook selesai diproses untuk timestamp: {latest_timestamp}")
 
     @staticmethod
-    def send_payload(payload: str, trace_id: str | None = None) -> bool:
+    def send_payload(payload: str, trace_id: str | None = None, logindex: object = None) -> bool:
         """Kirim payload ke semua webhook TANPA mengubah watermark timestamp.
 
         Dipakai untuk kirim ulang manual dari tab Query (data MDB).
@@ -179,49 +180,17 @@ class WebhookSender:
         signature = hmac.new(
             SECRET_KEY.encode(), payload.encode(), hashlib.sha256
         ).hexdigest()
-        if not WEBHOOK_URLS:
-            for url in ("",):
-                err_msg = "WEBHOOK_URLS kosong"
-                WebhookSender.save_to_database(payload, signature, url, trace_id)
-                WebhookSender.send_notification(
-                    "webhook_error",
-                    _format_error_message(url, trace_id, err_msg),
-                    dedup_key=f"send:{url}:EmptyWebhookURLs",
-                )
-            return False
-        all_ok = True
-        for url in WEBHOOK_URLS:
-            headers = _build_headers(signature, trace_id)
-            try:
-                response = requests.post(
-                    url, data=payload, headers=headers, timeout=30
-                )
-                response.raise_for_status()  # gagal -> masuk antrean retry SQLite, tidak dihapus
-                HealthMonitor.record_sent(True)
-                logger.info(f"Payload berhasil dikirim ke {url}")
-
-                WebhookSender.send_notification(
-                    "attendance",
-                    _format_payload_message("RESEND MANUAL NITGEN", payload),
-                    dedup_key="attendance_resend",
-                    cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
-                )
-            except requests.exceptions.RequestException as e:
-                HealthMonitor.record_sent(False)
-                all_ok = False
-                logger.error(
-                    f"[trace={trace_id}] Gagal mengirim payload ke {url}: {e}"
-                )
-                WebhookSender.save_to_database(payload, signature, url, trace_id)
-                WebhookSender.send_notification(
-                    "webhook_error",
-                    _format_error_message(url, trace_id, e),
-                    dedup_key=f"send:{url}:{type(e).__name__}",
-                )
-        return all_ok
+        return _dispatch_payload(
+            payload,
+            signature,
+            trace_id,
+            logindex,
+            notify_title="RESEND MANUAL NITGEN",
+            notify_dedup="attendance_resend",
+        )
 
     @staticmethod
-    def save_to_database(payload, signature, webhook_url, trace_id=None):
+    def save_to_database(payload, signature, webhook_url, trace_id=None, idempotency_key=None):
         try:
             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             pin = ""
@@ -232,17 +201,29 @@ class WebhookSender:
                 event_time = str(data.get("waktu") or timestamp)
             except Exception:
                 pass
+            idem_key = idempotency_key or build_idempotency_key(payload, webhook_url=webhook_url)
             conn = DatabaseConnection.get_sqlite_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                "INSERT INTO logs (payload, signature, webhook_url, timestamp, "
-                "retry_count, trace_id, pin, event_time) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (payload, signature, webhook_url, timestamp, 0, trace_id, pin, event_time),
-            )
-            conn.commit()
-            conn.close()
-            logger.info("Data webhook yang gagal disimpan ke SQLite.")
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id FROM logs WHERE idempotency_key = ? AND retry_count < ? LIMIT 1",
+                    (idem_key, int(MAX_RETRY)),
+                )
+                if cursor.fetchone() is not None:
+                    logger.info(
+                        f"Lewati simpan duplikat ke SQLite (idempotency_key={idem_key})."
+                    )
+                    return
+                cursor.execute(
+                    "INSERT INTO logs (payload, signature, webhook_url, timestamp, "
+                    "retry_count, trace_id, pin, event_time, idempotency_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (payload, signature, webhook_url, timestamp, 0, trace_id, pin, event_time, idem_key),
+                )
+                conn.commit()
+                logger.info("Data webhook yang gagal disimpan ke SQLite.")
+            finally:
+                conn.close()
         except Exception as e:
             logger.error(f"Error menyimpan data gagal ke SQLite: {e}")
 
@@ -258,15 +239,16 @@ class WebhookSender:
             conn = DatabaseConnection.get_sqlite_connection()
             cur = conn.cursor()
             cur.execute(
-                "SELECT payload, signature, webhook_url, trace_id, retry_count "
+                "SELECT payload, signature, webhook_url, trace_id, retry_count, idempotency_key "
                 "FROM logs WHERE id = ?",
                 (log_id,),
             )
             row = cur.fetchone()
             if not row:
                 return False
-            payload, signature, webhook_url, trace_id, retry_count = row
-            headers = _build_headers(signature, trace_id)
+            payload, signature, webhook_url, trace_id, retry_count, idempotency_key = row
+            idem_key = idempotency_key or build_idempotency_key(payload, webhook_url=webhook_url)
+            headers = _build_headers(signature, trace_id, idempotency_key=idem_key)
             try:
                 response = requests.post(
                     webhook_url, data=payload, headers=headers, timeout=30
@@ -322,7 +304,7 @@ class WebhookSender:
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute(
-                "SELECT id, payload, signature, webhook_url, retry_count, trace_id "
+                "SELECT id, payload, signature, webhook_url, retry_count, trace_id, idempotency_key "
                 "FROM logs "
                 "WHERE retry_count < ? "
                 "  AND (next_attempt_at IS NULL OR next_attempt_at <= ?) "
@@ -335,8 +317,9 @@ class WebhookSender:
                 return None
 
             for row in rows:
-                id, payload, signature, webhook_url, retry_count, trace_id = row
-                headers = _build_headers(signature, trace_id)
+                id, payload, signature, webhook_url, retry_count, trace_id, idempotency_key = row
+                idem_key = idempotency_key or build_idempotency_key(payload, webhook_url=webhook_url)
+                headers = _build_headers(signature, trace_id, idempotency_key=idem_key)
                 try:
                     response = requests.post(
                         webhook_url,
@@ -388,3 +371,176 @@ class WebhookSender:
                     conn.close()
                 except Exception:
                     logger.debug("Gagal menutup koneksi SQLite retry", exc_info=True)
+
+    @staticmethod
+    def get_dead_letter_items(limit: int = 100) -> list:
+        """Ambil item antrean yang mentok di MAX_RETRY (terbaru dulu)."""
+        conn = None
+        try:
+            conn = DatabaseConnection.get_sqlite_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, pin, event_time, webhook_url, retry_count, trace_id, "
+                "idempotency_key, timestamp FROM logs WHERE retry_count >= ? "
+                "ORDER BY id DESC LIMIT ?",
+                (int(MAX_RETRY), int(limit)),
+            )
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        except Exception as e:
+            logger.error(f"get_dead_letter_items error: {e}")
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def get_dead_letter_count() -> int:
+        conn = None
+        try:
+            conn = DatabaseConnection.get_sqlite_connection()
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM logs WHERE retry_count >= ?", (int(MAX_RETRY),))
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+        except Exception as e:
+            logger.error(f"get_dead_letter_count error: {e}")
+            return 0
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def reset_dead_letter(log_id=None) -> int:
+        """Reset retry_count=0 & next_attempt_at=NULL agar diproses ulang."""
+        conn = None
+        try:
+            conn = DatabaseConnection.get_sqlite_connection()
+            cur = conn.cursor()
+            if log_id is not None:
+                cur.execute(
+                    "UPDATE logs SET retry_count = 0, next_attempt_at = NULL "
+                    "WHERE id = ? AND retry_count >= ?",
+                    (int(log_id), int(MAX_RETRY)),
+                )
+            else:
+                cur.execute(
+                    "UPDATE logs SET retry_count = 0, next_attempt_at = NULL "
+                    "WHERE retry_count >= ?",
+                    (int(MAX_RETRY),),
+                )
+            conn.commit()
+            n = int(cur.rowcount or 0)
+            logger.info(f"Reset dead-letter: {n} item dikembalikan ke antrean.")
+            return n
+        except Exception as e:
+            logger.error(f"reset_dead_letter error: {e}")
+            return 0
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def mask_secret(val) -> str:
+    """Samarkan nilai rahasia: hanya 4 karakter terakhir yang tampak."""
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "*" * len(s)
+    return ("*" * (len(s) - 4)) + s[-4:]
+
+
+def _webhook_mode() -> str:
+    mode = str(WEBHOOK_MODE or "all").strip().lower()
+    return mode if mode in ("all", "failover") else "all"
+
+
+def _dispatch_payload(payload, signature, trace_id=None, logindex=None,
+                      notify_title=None, notify_dedup=None) -> bool:
+    """Kirim payload ke webhook sesuai WEBHOOK_MODE.
+
+    mode=all      : kirim ke semua URL (perilaku lama).
+    mode=failover : coba URL berurutan; berhenti di URL pertama yang sukses.
+    """
+    mode = _webhook_mode()
+    urls = list(WEBHOOK_URLS)
+    if not urls:
+        err_msg = "WEBHOOK_URLS kosong"
+        logger.error(f"[trace={trace_id}] {err_msg}")
+        WebhookSender.send_notification(
+            "webhook_error",
+            _format_error_message("", trace_id, err_msg),
+            dedup_key="send::EmptyWebhookURLs",
+        )
+        return False
+
+    all_ok = True
+    for url in urls:
+        idem_key = build_idempotency_key(payload, webhook_url=url, logindex=logindex)
+        headers = _build_headers(signature, trace_id, idempotency_key=idem_key)
+        try:
+            response = requests.post(url, data=payload, headers=headers, timeout=30)
+            response.raise_for_status()
+            HealthMonitor.record_sent(True)
+            logger.info(f"Data berhasil dikirim ke {url}")
+            if notify_title:
+                WebhookSender.send_notification(
+                    "attendance",
+                    _format_payload_message(notify_title, payload),
+                    dedup_key=notify_dedup or "attendance_sent",
+                    cooldown_sec=min(NOTIFY_COOLDOWN_SECONDS, 10),
+                )
+            if mode == "failover":
+                return True
+        except requests.exceptions.RequestException as e:
+            HealthMonitor.record_sent(False)
+            all_ok = False
+            logger.error(f"[trace={trace_id}] Gagal mengirim data ke {url}: {e}")
+            WebhookSender.save_to_database(
+                payload, signature, url, trace_id, idempotency_key=idem_key
+            )
+            WebhookSender.send_notification(
+                "webhook_error",
+                _format_error_message(url, trace_id, e),
+                dedup_key=f"send:{url}:{type(e).__name__}",
+            )
+    if mode == "failover":
+        return False
+    return all_ok
+
+
+def run_self_test() -> dict:
+    """Uji cepat koneksi MDB/ODBC dan keterjangkauan URL webhook."""
+    results = {"odbc": False, "webhooks": [], "webhook_mode": _webhook_mode()}
+    try:
+        conn = DatabaseConnection.get_odbc_connection()
+        try:
+            conn.close()
+        except Exception:
+            pass
+        results["odbc"] = True
+    except Exception as exc:
+        results["odbc_error"] = f"{type(exc).__name__}: {exc}"
+
+    for url in WEBHOOK_URLS:
+        item = {"url": url, "ok": False}
+        try:
+            resp = requests.head(url, timeout=5, allow_redirects=True)
+            if resp.status_code in (405, 501):
+                resp = requests.get(url, timeout=5, allow_redirects=True)
+            item["status"] = resp.status_code
+            item["ok"] = resp.status_code < 500
+        except Exception as exc:
+            item["error"] = f"{type(exc).__name__}: {exc}"
+        results["webhooks"].append(item)
+    return results

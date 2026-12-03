@@ -13,6 +13,7 @@ ENV_FIELDS = [
     ("UI_THEME", "Tema UI (system/dark/light)", "str", False, "Umum"),
     ("WEBHOOK_URLS", "Webhook URLs (pisah koma)", "csv", False, "Webhook"),
     ("SECRET_KEY", "Secret key HMAC", "str", True, "Webhook"),
+    ("WEBHOOK_MODE", "Mode webhook (all/failover)", "str", False, "Webhook"),
     ("TELEGRAM_TOKEN", "Telegram bot token", "str", True, "Telegram"),
     ("TELEGRAM_CHAT_ID", "Telegram chat id", "str", False, "Telegram"),
     ("NOTIFY_RESTART", "Notif Telegram: Restart aplikasi", "bool", False, "Telegram"),

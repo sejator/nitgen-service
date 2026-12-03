@@ -14,12 +14,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import winreg
 
-from src.config import DATABASE_SQLITE, HEALTH_PORT
+from src.config import DATABASE_SQLITE, HEALTH_PORT, WEBHOOK_MODE
 from src.health import HealthMonitor
 from src.paths import APP_NAME, app_data_dir, resource_path
 from src.settings import ENV_FIELDS, export_env, import_env, read_env, write_env
 from src.timestamp import TimestampManager
-from src.webhook import WebhookSender
+from src.webhook import WebhookSender, run_self_test
 from src.finger_db import FingerDB, describe_authtype
 from src.finger_log import LogDB, PAGE_SIZE
 from src.gui_finger import FingerTabMixin
@@ -463,13 +463,21 @@ class AppWindow(FingerTabMixin):
                     bordercolor=BG, arrowcolor=DIM, borderwidth=0)
         s.map("Vertical.TScrollbar", background=[("active", BORDER)])
 
+    CARD_W = 260
+    CARD_H = 96
+
     def _card(self, parent, title, key, r, c):
-        f = ttk.Frame(parent, style="Card.TFrame", padding=(16, 12))
+        f = ttk.Frame(parent, style="Card.TFrame", padding=(16, 12),
+                      width=self.CARD_W, height=self.CARD_H)
         f.grid(row=r, column=c, sticky="nsew", padx=6, pady=6)
-        ttk.Label(f, text=title, style="CardLabel.TLabel").pack(anchor="w")
+        f.grid_propagate(False)
+        f.pack_propagate(False)
+        ttk.Label(f, text=title, style="CardLabel.TLabel").pack(anchor="w", fill="x")
         v = tk.StringVar(value="-")
         self._vars[key] = v
-        ttk.Label(f, textvariable=v, style="CardValue.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(f, textvariable=v, style="CardValue.TLabel",
+                  anchor="w", wraplength=self.CARD_W - 40).pack(
+            anchor="w", fill="x", pady=(6, 0))
 
     def _build(self):
         self._header = ttk.Frame(self.root, style="Bg.TFrame", padding=(24, 20, 24, 8))
@@ -612,7 +620,9 @@ class AppWindow(FingerTabMixin):
         mid = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 2))
         mid.pack(fill="both", expand=True)
         for i in range(3):
-            mid.columnconfigure(i, weight=1)
+            mid.columnconfigure(i, weight=1, uniform="dash_col")
+        for i in range(4):
+            mid.rowconfigure(i, weight=1, uniform="dash_row")
         self._card(mid, "UPTIME", "uptime", 0, 0)
         self._card(mid, "POLL TERAKHIR", "last_poll", 0, 1)
         self._card(mid, "DATA TERAKHIR", "last_row", 0, 2)
@@ -623,6 +633,8 @@ class AppWindow(FingerTabMixin):
         self._card(mid, "KIRIM OK/GAGAL", "sent", 2, 1)
         self._card(mid, "RETRY OK/GAGAL", "retry", 2, 2)
         self._card(mid, "ANTREAN", "queue", 3, 0)
+        self._card(mid, "DEAD-LETTER", "dead", 3, 1)
+        self._card(mid, "MODE WEBHOOK", "wh_mode", 3, 2)
 
         self._err = tk.StringVar(value="")
         self._err_lbl = tk.Label(
@@ -641,6 +653,10 @@ class AppWindow(FingerTabMixin):
                    command=self._clear_error_log).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Folder Data", style="Action.TButton",
                    command=self._open_folder).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Self-Test", style="Action.TButton",
+                   command=self._self_test).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Reset Dead-Letter", style="Action.TButton",
+                   command=self._reset_dead_letter).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Keluar", style="Danger.TButton",
                    command=self.quit).pack(side="right")
         ttk.Button(bar, text="Sembunyikan", style="Action.TButton",
@@ -1149,6 +1165,16 @@ class AppWindow(FingerTabMixin):
             str(snap.get("total_retries_sent", 0)) + " / " + str(snap.get("total_retries_failed", 0))
         )
         v["queue"].set(str(snap.get("queue_depth", 0)))
+        try:
+            dead = WebhookSender.get_dead_letter_count()
+        except Exception:
+            dead = 0
+        v["dead"].set(str(dead))
+        try:
+            mode = str(read_env().get("WEBHOOK_MODE") or WEBHOOK_MODE or "all").upper()
+        except Exception:
+            mode = str(WEBHOOK_MODE or "all").upper()
+        v["wh_mode"].set(mode)
         err = snap.get("last_error")
         if err:
             self._err.set("Error terakhir: " + str(err)[:200])
@@ -1387,6 +1413,50 @@ class AppWindow(FingerTabMixin):
             os.startfile(app_data_dir())  # type: ignore[attr-defined]
         except Exception:
             logger.debug("buka folder gagal", exc_info=True)
+
+    def _self_test(self):
+        import json as _json
+        try:
+            res = run_self_test()
+        except Exception as exc:
+            messagebox.showerror("Self-Test", f"Gagal menjalankan self-test:\n{exc}")
+            return
+        lines = []
+        lines.append("MDB/ODBC: " + ("OK" if res.get("odbc") else "GAGAL"))
+        if res.get("odbc_error"):
+            lines.append("  " + str(res["odbc_error"])[:200])
+        lines.append("Mode webhook: " + str(res.get("webhook_mode")).upper())
+        whs = res.get("webhooks") or []
+        if not whs:
+            lines.append("Webhook: (tidak ada URL terdaftar)")
+        for item in whs:
+            if item.get("ok"):
+                lines.append(f"  [OK] {item.get('url')} -> {item.get('status')}")
+            else:
+                detail = item.get("error") or ("HTTP " + str(item.get("status")))
+                lines.append(f"  [GAGAL] {item.get('url')} -> {detail}")
+        messagebox.showinfo("Self-Test", "\n".join(lines))
+
+    def _reset_dead_letter(self):
+        try:
+            n = WebhookSender.get_dead_letter_count()
+        except Exception:
+            n = 0
+        if n <= 0:
+            messagebox.showinfo("Reset Dead-Letter", "Tidak ada item dead-letter.")
+            return
+        if not messagebox.askyesno(
+            "Reset Dead-Letter",
+            f"Kembalikan {n} item dead-letter ke antrean retry?",
+        ):
+            return
+        try:
+            done = WebhookSender.reset_dead_letter()
+        except Exception as exc:
+            messagebox.showerror("Reset Dead-Letter", f"Gagal reset:\n{exc}")
+            return
+        messagebox.showinfo("Reset Dead-Letter", f"{done} item dikembalikan ke antrean.")
+        self._refresh()
 
     def _flash_widget(self, widget, base_bg=None, base_fg=None, cycles=8):
         """Pulse warna background widget dari accent ke warna asli."""
