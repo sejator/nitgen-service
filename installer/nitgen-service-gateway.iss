@@ -70,6 +70,11 @@ Type: filesandordirs; Name: "{commonappdata}\NitgenServiceGateway"
 var
   AppWasRunning: Boolean;
 
+function GetShutdownFlagPath(): String;
+begin
+  Result := ExpandConstant('{commonappdata}\NitgenServiceGateway\shutdown.flag');
+end;
+
 function IsAppRunning(): Boolean;
 var
   ResultCode: Integer;
@@ -77,6 +82,23 @@ begin
   // tasklist mengembalikan 0 bila proses ditemukan, 1 bila tidak
   Result := Exec('cmd.exe', '/c tasklist /FI "IMAGENAME eq {#AppExeName}" | find /I "{#AppExeName}" >NUL',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+function WaitForAppExit(MaxMillis: Integer): Boolean;
+var
+  Elapsed, Step: Integer;
+begin
+  Elapsed := 0;
+  Step := 250;
+  while Elapsed < MaxMillis do begin
+    if not IsAppRunning() then begin
+      Result := True;
+      exit;
+    end;
+    Sleep(Step);
+    Elapsed := Elapsed + Step;
+  end;
+  Result := not IsAppRunning();
 end;
 
 procedure KillApp();
@@ -95,19 +117,39 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  i: Integer;
+  FlagPath: String;
 begin
-  // Hentikan instance lama SEBELUM file ditimpa, agar tidak muncul
-  // dialog "Setup was unable to automatically close all applications".
-  if IsAppRunning() then begin
-    Log('NitgenServiceGateway terdeteksi berjalan. Menghentikan paksa...');
-    KillApp();
-  end;
-  if IsAppRunning() then begin
-    // masih hidup? coba sekali lagi setelah jeda singkat
-    Sleep(1500);
-    KillApp();
-  end;
   Result := '';
+  if not IsAppRunning() then begin
+    Log('Tidak ada instance NitgenServiceGateway yang berjalan.');
+    exit;
+  end;
+
+  // 1) Minta shutdown rapi lewat shutdown.flag (dipantau main.py & GUI).
+  FlagPath := GetShutdownFlagPath();
+  Log('Menulis shutdown flag: ' + FlagPath);
+  SaveStringToFile(FlagPath, 'shutdown', False);
+
+  // 2) Tunggu hingga 8 detik agar aplikasi (threads + tray) berhenti sendiri.
+  if WaitForAppExit(8000) then begin
+    Log('Aplikasi berhenti rapi via shutdown.flag.');
+    exit;
+  end;
+
+  // 3) Masih hidup? taskkill berulang (PyInstaller onefile: parent+child).
+  for i := 1 to 5 do begin
+    Log('Paksa hentikan NitgenServiceGateway (percobaan ' + IntToStr(i) + ').');
+    KillApp();
+    if WaitForAppExit(3000) then begin
+      Log('Aplikasi berhenti setelah taskkill percobaan ' + IntToStr(i) + '.');
+      exit;
+    end;
+  end;
+
+  // 4) Bersihkan flag jika masih ada (aplikasi mungkin tidak sempat menghapus).
+  DeleteFile(FlagPath);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

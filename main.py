@@ -234,9 +234,30 @@ def shutdown(threads, reason="unknown"):
             t.join(timeout=10)
 
 
+SHUTDOWN_FLAG = os.path.join(app_data_dir(), "shutdown.flag")
+
+
+def _consume_shutdown_flag() -> bool:
+    """Bila installer menulis shutdown.flag, bersihkan dan minta stop."""
+    try:
+        if os.path.exists(SHUTDOWN_FLAG):
+            try:
+                os.remove(SHUTDOWN_FLAG)
+            except Exception:
+                logger.debug("Gagal hapus shutdown.flag", exc_info=True)
+            logger.info("Shutdown flag terdeteksi dari installer; meminta stop.")
+            return True
+    except Exception:
+        logger.debug("Cek shutdown.flag gagal", exc_info=True)
+    return False
+
+
 def _headless_loop():
     try:
         while not stop_event.is_set():
+            if _consume_shutdown_flag():
+                stop_event.set()
+                break
             sleep(1)
     except KeyboardInterrupt:
         logger.info("Program stopped by user (CTRL + C).")
@@ -265,6 +286,7 @@ def _run_gui():
         on_quit=lambda: stop_event.set(),
         start_hidden=start_hidden,
         on_clear_log=clear_error_logs,
+        shutdown_flag_path=SHUTDOWN_FLAG,
     )
     icon = create_tray_icon(
         on_exit=lambda: window.root.after(0, window.quit),

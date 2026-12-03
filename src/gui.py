@@ -381,9 +381,10 @@ def _apply_date_entry_theme(dp):
         pass
 
 class AppWindow(FingerTabMixin):
-    def __init__(self, on_quit, start_hidden=False, on_clear_log=None):
+    def __init__(self, on_quit, start_hidden=False, on_clear_log=None, shutdown_flag_path=None):
         self._on_quit = on_quit
         self._on_clear_log = on_clear_log
+        self._shutdown_flag_path = shutdown_flag_path
         self._theme_pref = theme.get_pref()
         _apply_palette(theme.resolve(self._theme_pref))
         self.root = tk.Tk()
@@ -1127,10 +1128,23 @@ class AppWindow(FingerTabMixin):
         tree.bind('<KeyRelease-End>', lambda e: self.root.after(20, self._check_query_autoscroll), add='+')
 
     def _tick(self):
+        # Cek shutdown.flag dari installer agar proses bisa berhenti rapi
+        # (threads + tray ikut berhenti) sebelum file ditimpa.
+        if self._shutdown_flag_path:
+            try:
+                if os.path.exists(self._shutdown_flag_path):
+                    logger.info("Shutdown flag terdeteksi; menutup GUI untuk update.")
+                    self.quit()
+                    return
+            except Exception:
+                logger.debug("cek shutdown flag gagal", exc_info=True)
         try:
             self._refresh()
         finally:
-            self.root.after(1500, self._tick)
+            try:
+                self.root.after(1500, self._tick)
+            except Exception:
+                pass
 
     def _refresh(self):
         try:
@@ -1579,6 +1593,12 @@ class AppWindow(FingerTabMixin):
         try:
             self._on_quit()
         finally:
+            if self._shutdown_flag_path:
+                try:
+                    if os.path.exists(self._shutdown_flag_path):
+                        os.remove(self._shutdown_flag_path)
+                except Exception:
+                    pass
             try:
                 self.root.quit()
                 self.root.destroy()
