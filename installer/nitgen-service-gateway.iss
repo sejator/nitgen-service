@@ -21,6 +21,11 @@ OutputBaseFilename=NitgenServiceGateway-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; Auto-update ramah: kita hentikan proses lama sendiri lewat [Code].
+; Matikan deteksi/prompt bawaan Inno agar tidak muncul dialog
+; "Select action - Setup was unable to automatically close all applications".
+CloseApplications=no
+RestartApplications=no
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}
 SetupIconFile=..\assets\icon.ico
@@ -62,6 +67,60 @@ Filename: "{cmd}"; Parameters: "/c taskkill /F /IM {#AppExeName}"; Flags: runhid
 Type: filesandordirs; Name: "{commonappdata}\NitgenServiceGateway"
 
 [Code]
+var
+  AppWasRunning: Boolean;
+
+function IsAppRunning(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  // tasklist mengembalikan 0 bila proses ditemukan, 1 bila tidak
+  Result := Exec('cmd.exe', '/c tasklist /FI "IMAGENAME eq {#AppExeName}" | find /I "{#AppExeName}" >NUL',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+procedure KillApp();
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /T /IM {#AppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // beri waktu OS melepas handle file
+  Sleep(1500);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  AppWasRunning := IsAppRunning();
+  Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  // Hentikan instance lama SEBELUM file ditimpa, agar tidak muncul
+  // dialog "Setup was unable to automatically close all applications".
+  if IsAppRunning() then begin
+    Log('NitgenServiceGateway terdeteksi berjalan. Menghentikan paksa...');
+    KillApp();
+  end;
+  if IsAppRunning() then begin
+    // masih hidup? coba sekali lagi setelah jeda singkat
+    Sleep(1500);
+    KillApp();
+  end;
+  Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and AppWasRunning then begin
+    Log('Aplikasi sebelumnya berjalan; menjalankan ulang versi baru (--hidden).');
+    Exec(ExpandConstant('{app}\{#AppExeName}'), '--hidden', ExpandConstant('{app}'),
+      SW_HIDE, ewNoWait, ResultCode);
+  end;
+end;
+
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
