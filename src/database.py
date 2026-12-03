@@ -92,6 +92,9 @@ class DatabaseConnection:
             if "event_time" not in existing_cols:
                 cursor.execute("ALTER TABLE logs ADD COLUMN event_time TEXT")
                 logger.info("Migrasi: kolom event_time ditambahkan ke tabel logs.")
+            if "idempotency_key" not in existing_cols:
+                cursor.execute("ALTER TABLE logs ADD COLUMN idempotency_key TEXT")
+                logger.info("Migrasi: kolom idempotency_key ditambahkan ke tabel logs.")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_logs_pin ON logs(pin)")
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_logs_event_time ON logs(event_time)"
@@ -99,6 +102,10 @@ class DatabaseConnection:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_logs_next_attempt "
                 "ON logs(next_attempt_at)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_logs_idempotency_key "
+                "ON logs(idempotency_key)"
             )
             conn.commit()
             conn.close()

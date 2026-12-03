@@ -7,9 +7,15 @@ from datetime import datetime
 from typing import Optional
 
 from src.database import DatabaseConnection
+from src.timestamp import TimestampManager
 from src.webhook import WebhookSender
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_pin(userid) -> str:
+    s = str(userid or "").strip()
+    return s[:-5] if len(s) > 5 else s
 
 
 @dataclass
@@ -38,7 +44,7 @@ class FingerprintHandler:
     def _row_to_payload(row) -> str:
         fingerprint_data = {
             "key": row.key,
-            "pin": row.pin[:-5] if row.pin else "0",
+            "pin": _strip_pin(row.pin),
             "waktu": row.waktu.strftime("%Y-%m-%d %H:%M:%S"),
             "status": row.status,
             "verifikasi": row.verifikasi,
@@ -78,7 +84,13 @@ class FingerprintHandler:
             latest_timestamp = rows[-1].slogtime
             for row in rows:
                 payload = FingerprintHandler._row_to_payload(row)
-                WebhookSender.send_to_webhook(payload, latest_timestamp, trace_id)
+                logindex = getattr(row, "logindex", None)
+                WebhookSender.send_to_webhook(
+                    payload, latest_timestamp, trace_id, logindex=logindex
+                )
+
+            TimestampManager.write_last_timestamp(latest_timestamp)
+            logger.info(f"[trace={trace_id}] Timestamp terakhir disimpan: {latest_timestamp}")
 
             return PollResult(
                 "ok",
