@@ -62,17 +62,16 @@ class FingerprintHandler:
         """
         trace_id = uuid.uuid4().hex[:12]
         started = time.perf_counter()
-        conn = None
         try:
-            conn = DatabaseConnection.get_odbc_connection()
-            cursor = conn.cursor()
-
-            query = FingerprintHandler._build_query()
-            logger.info(
-                f"[trace={trace_id}] Mengambil data setelah waktu: {last_checked_time}"
-            )
-            cursor.execute(query, (last_checked_time,))
-            rows = cursor.fetchall()
+            # Ambil data dalam satu kursor ODBC bersama; kunci dilepas segera
+            # setelah fetch, sebelum pengiriman HTTP ke webhook.
+            with DatabaseConnection.odbc_cursor() as cursor:
+                query = FingerprintHandler._build_query()
+                logger.info(
+                    f"[trace={trace_id}] Mengambil data setelah waktu: {last_checked_time}"
+                )
+                cursor.execute(query, (last_checked_time,))
+                rows = cursor.fetchall()
 
             duration_ms = int((time.perf_counter() - started) * 1000)
             if not rows:
@@ -110,9 +109,3 @@ class FingerprintHandler:
                 int((time.perf_counter() - started) * 1000),
                 trace_id=trace_id,
             )
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    logger.debug("Gagal menutup koneksi ODBC", exc_info=True)

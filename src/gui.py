@@ -11,7 +11,7 @@ import sys
 import threading
 import uuid
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 import winreg
 
 from src.config import DATABASE_SQLITE, HEALTH_PORT, WEBHOOK_MODE
@@ -623,7 +623,10 @@ class AppWindow(FingerTabMixin):
         for i in range(3):
             mid.columnconfigure(i, weight=1, uniform="dash_col")
         for i in range(4):
-            mid.rowconfigure(i, weight=1, uniform="dash_row")
+            # weight=0: tinggi baris kartu dikunci ke CARD_H dan TIDAK ikut
+            # membesar/mengecil saat ruang vertikal berubah (mis. banner error
+            # muncul/hilang. uniform memastikan semua baris sama tinggi).
+            mid.rowconfigure(i, weight=0, uniform="dash_row")
         self._card(mid, "UPTIME", "uptime", 0, 0)
         self._card(mid, "POLL TERAKHIR", "last_poll", 0, 1)
         self._card(mid, "DATA TERAKHIR", "last_row", 0, 2)
@@ -638,8 +641,13 @@ class AppWindow(FingerTabMixin):
         self._card(mid, "MODE WEBHOOK", "wh_mode", 3, 2)
 
         self._err = tk.StringVar(value="")
+        # Holder tinggi-tetap: muncul/hilangnya banner error tidak menggeser
+        # tinggi kartu maupun tombol aksi di bawahnya.
+        self._err_holder = tk.Frame(parent, bg=BG, height=34)
+        self._err_holder.pack(fill="x", padx=24, pady=(4, 0))
+        self._err_holder.pack_propagate(False)
         self._err_lbl = tk.Label(
-            parent, textvariable=self._err, bg="#7f1d1d", fg="#fecaca",
+            self._err_holder, textvariable=self._err, bg="#7f1d1d", fg="#fecaca",
             anchor="w", justify="left", wraplength=840,
             font=("Segoe UI", 9), padx=12, pady=6,
         )
@@ -1193,7 +1201,7 @@ class AppWindow(FingerTabMixin):
         if err:
             self._err.set("Error terakhir: " + str(err)[:200])
             if not self._err_lbl.winfo_ismapped():
-                self._err_lbl.pack(fill="x", padx=24, pady=(4, 0))
+                self._err_lbl.pack(fill="both", expand=True)
         else:
             self._err.set("")
             if self._err_lbl.winfo_ismapped():
@@ -1415,12 +1423,55 @@ class AppWindow(FingerTabMixin):
             messagebox.showwarning("Clear Error Log", msg)
 
     def _open_log(self):
+        """Tampilkan isi error.log dalam dialog internal (tanpa buka file eksternal)."""
         p = os.path.join(app_data_dir(), "error.log")
-        if os.path.exists(p):
-            try:
-                os.startfile(p)  # type: ignore[attr-defined]
-            except Exception:
-                logger.debug("buka log gagal", exc_info=True)
+        if not os.path.exists(p):
+            messagebox.showinfo("Error Log", "File error.log tidak ditemukan.")
+            return
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except Exception as exc:
+            messagebox.showerror("Error Log", f"Gagal membaca error.log:\n{exc}")
+            logger.debug("baca error.log gagal", exc_info=True)
+            return
+
+        if not lines:
+            messagebox.showinfo("Error Log", "Error log kosong.")
+            return
+
+        # Ambil 200 baris terakhir agar dialog tetap ringan meski file besar.
+        tail = lines[-200:]
+        content = "".join(tail)
+
+        win = tk.Toplevel(self.root)
+        win.title("Error Log")
+        win.geometry("900x500")
+        win.transient(self.root)
+        win.grab_set()
+
+        ttk.Label(
+            win,
+            text=f"Menampilkan {len(tail)} baris terakhir dari {len(lines)} baris total",
+        ).pack(anchor="w", padx=10, pady=(8, 0))
+
+        txt = scrolledtext.ScrolledText(win, wrap="none", font=("Consolas", 9))
+        txt.pack(fill="both", expand=True, padx=10, pady=8)
+        txt.insert("1.0", content)
+        txt.configure(state="disabled")
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=10, pady=(0, 8))
+
+        def _copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+            messagebox.showinfo("Salin", "Isi log telah disalin ke clipboard.")
+
+        ttk.Button(btns, text="Salin ke Clipboard", command=_copy).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Tutup", command=win.destroy).pack(side="right")
+
+        win.wait_window()
 
     def _open_folder(self):
         try:

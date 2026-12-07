@@ -1,10 +1,40 @@
-import sqlite3
-import pyodbc
+import contextlib
 import logging
 import os
+import sqlite3
+import threading
+import time
+
+import pyodbc
+
 from src.config import DATABASE_SQLITE, MDB_FILE, MDB_PASS
 
 logger = logging.getLogger(__name__)
+
+# Nonaktifkan pooling bawaan pyodbc agar Jet/ACE tidak menahan handle
+# setelah close() dan menghasilkan 'Too many client tasks' (-1036).
+try:
+    pyodbc.pooling = False
+except Exception:
+    logger.debug('Tidak bisa menonaktifkan pyodbc.pooling', exc_info=True)
+
+# Semua akses MDB diserialisasi lewat satu lock + satu koneksi bersama.
+_ODBC_LOCK = threading.RLock()
+_ODBC_CONN = None
+_ODBC_LAST_USE = 0.0
+_ODBC_RETRY_AT = 0.0
+_ODBC_FAIL_STREAK = 0
+
+# Koneksi dibiarkan terbuka cukup lama: poller berjalan tiap ~60s,
+# jadi idle-close di 60s justru membuat connect/close baru setiap siklus
+# yang memperparah akumulasi handle Jet/ACE (-1036 Too many client tasks).
+_ODBC_IDLE_CLOSE_SEC = 300
+_ODBC_CONNECT_TIMEOUT = 15
+_ODBC_RETRY_BASE = 5
+_ODBC_RETRY_MAX = 120
+
+# SQLSTATE yang menandakan koneksi sudah tidak bisa dipakai lagi.
+_ODBC_FATAL_STATES = {'08001', '08003', '08004', '08006', '08007', '08S01'}
 
 
 class DatabaseConnection:
@@ -30,21 +60,111 @@ class DatabaseConnection:
                 return preferred
         if drivers:
             return drivers[0]
-        raise pyodbc.Error("Driver ODBC Microsoft Access (ACE/Jet) tidak ditemukan di sistem.")
+        raise pyodbc.Error('Driver ODBC Microsoft Access (ACE/Jet) tidak ditemukan di sistem.')
+
+    @staticmethod
+    def _odbc_conn_str():
+        if not MDB_FILE or not os.path.exists(MDB_FILE):
+            raise pyodbc.Error('File database MDB tidak ditemukan: ' + MDB_FILE)
+        driver = DatabaseConnection.resolve_access_driver()
+        parts = ['DRIVER={' + driver + '}', 'DBQ=' + os.path.abspath(MDB_FILE)]
+        if MDB_PASS:
+            parts.append('PWD=' + MDB_PASS)
+        return ';'.join(parts)
 
     @staticmethod
     def get_odbc_connection():
+        """Kompatibilitas: koneksi ODBC bersama (jangan ditutup oleh pemanggil)."""
+        with _ODBC_LOCK:
+            return DatabaseConnection._get_odbc_locked()
+
+    @staticmethod
+    def _close_odbc_locked() -> None:
+        global _ODBC_CONN
+        conn, _ODBC_CONN = _ODBC_CONN, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                logger.debug('Gagal menutup koneksi ODBC', exc_info=True)
+
+    @staticmethod
+    def _odbc_is_fatal(exc: Exception) -> bool:
         try:
-            if not MDB_FILE or not os.path.exists(MDB_FILE):
-                raise pyodbc.Error(f"File database MDB tidak ditemukan: {MDB_FILE}")
-            driver = DatabaseConnection.resolve_access_driver()
-            parts = [f"DRIVER={{{driver}}}", f"DBQ={os.path.abspath(MDB_FILE)}"]
-            if MDB_PASS:
-                parts.append(f"PWD={MDB_PASS}")
-            return pyodbc.connect(";".join(parts), autocommit=True)
-        except pyodbc.Error as e:
-            logger.error(f"Gagal koneksi ke database ODBC: {e}")
-            raise
+            state = str(getattr(exc, 'args', ('', ''))[0] or '')
+            return state in _ODBC_FATAL_STATES
+        except Exception:
+            return False
+
+    @staticmethod
+    def _get_odbc_locked():
+        global _ODBC_CONN, _ODBC_LAST_USE, _ODBC_FAIL_STREAK, _ODBC_RETRY_AT
+        now = time.monotonic()
+        if now < _ODBC_RETRY_AT:
+            raise pyodbc.OperationalError(
+                'ODBC cooldown aktif, percobaan berikutnya dalam '
+                f'{int(_ODBC_RETRY_AT - now) + 1}s'
+            )
+        if _ODBC_CONN is not None and (now - _ODBC_LAST_USE) > _ODBC_IDLE_CLOSE_SEC:
+            DatabaseConnection._close_odbc_locked()
+        if _ODBC_CONN is None:
+            conn_str = DatabaseConnection._odbc_conn_str()
+            try:
+                _ODBC_CONN = pyodbc.connect(
+                    conn_str,
+                    autocommit=True,
+                    timeout=_ODBC_CONNECT_TIMEOUT,
+                )
+            except pyodbc.Error as e:
+                _ODBC_FAIL_STREAK += 1
+                delay = min(
+                    _ODBC_RETRY_MAX,
+                    _ODBC_RETRY_BASE * (2 ** (_ODBC_FAIL_STREAK - 1)),
+                )
+                _ODBC_RETRY_AT = time.monotonic() + delay
+                logger.error(
+                    'Gagal koneksi ke database ODBC (gagal berturut-turut: '
+                    f'{_ODBC_FAIL_STREAK}, cooldown {delay}s): {e}'
+                )
+                raise
+        _ODBC_FAIL_STREAK = 0
+        _ODBC_RETRY_AT = 0.0
+        _ODBC_LAST_USE = time.monotonic()
+        return _ODBC_CONN
+
+    @staticmethod
+    @contextlib.contextmanager
+    def odbc_cursor(retries: int = 1):
+        """Koneksi ODBC bersama + lock; cursor ditutup otomatis."""
+        global _ODBC_CONN, _ODBC_LAST_USE
+        attempts = max(1, int(retries) + 1)
+        with _ODBC_LOCK:
+            for attempt in range(attempts):
+                conn = DatabaseConnection._get_odbc_locked()
+                cursor = None
+                try:
+                    cursor = conn.cursor()
+                except pyodbc.Error as exc:
+                    DatabaseConnection._close_odbc_locked()
+                    if attempt + 1 < attempts:
+                        continue
+                    logger.error('Gagal membuat cursor ODBC: ' + str(exc))
+                    raise
+                try:
+                    yield cursor
+                except pyodbc.Error as exc:
+                    if DatabaseConnection._odbc_is_fatal(exc):
+                        DatabaseConnection._close_odbc_locked()
+                    raise
+                finally:
+                    if cursor is not None:
+                        try:
+                            cursor.close()
+                        except Exception:
+                            logger.debug('Gagal menutup cursor ODBC', exc_info=True)
+                    _ODBC_LAST_USE = time.monotonic()
+                return
+
 
     @staticmethod
     def create_db():

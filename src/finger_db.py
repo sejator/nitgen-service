@@ -89,23 +89,8 @@ class FingerDB:
     """Akses baca ke MDB fingerprint (tidak menulis apa pun)."""
 
     @staticmethod
-    def _connect():
-        return DatabaseConnection.get_odbc_connection()
-
-    @staticmethod
-    def _close(conn):
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    @staticmethod
     def list_users(search: str = "", limit: int = 500, only_finger: bool = False):
-        conn = None
-        try:
-            conn = FingerDB._connect()
-            cur = conn.cursor()
+        with DatabaseConnection.odbc_cursor() as cur:
             where = []
             params = []
             s = (search or "").strip()
@@ -147,27 +132,17 @@ class FingerDB:
                     )
                 )
             return out
-        finally:
-            FingerDB._close(conn)
 
     @staticmethod
     def list_groups():
         """Return {groupid: groupname} dari NGAC_GROUP."""
-        conn = None
-        try:
-            conn = FingerDB._connect()
-            cur = conn.cursor()
+        with DatabaseConnection.odbc_cursor() as cur:
             cur.execute("SELECT groupid, groupname FROM NGAC_GROUP")
             return {int(r[0]): str(r[1] or "-") for r in cur.fetchall() if r[0] is not None}
-        finally:
-            FingerDB._close(conn)
 
     @staticmethod
     def list_terminals():
-        conn = None
-        try:
-            conn = FingerDB._connect()
-            cur = conn.cursor()
+        with DatabaseConnection.odbc_cursor() as cur:
             cur.execute(
                 "SELECT nodeid, nodename, description, status "
                 "FROM NGAC_TERMINAL "
@@ -194,15 +169,10 @@ class FingerDB:
                     )
                 )
             return out
-        finally:
-            FingerDB._close(conn)
 
     @staticmethod
     def user_terminals(userid: str):
-        conn = None
-        try:
-            conn = FingerDB._connect()
-            cur = conn.cursor()
+        with DatabaseConnection.odbc_cursor() as cur:
             cur.execute(
                 "SELECT t.nodeid, t.nodename, t.description, t.status "
                 "FROM (NGAC_TERMINALUSER tu "
@@ -222,5 +192,3 @@ class FingerDB:
                     )
                 )
             return out
-        finally:
-            FingerDB._close(conn)

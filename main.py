@@ -127,8 +127,25 @@ def clear_error_logs() -> tuple[bool, str]:
                 continue
             try:
                 if path == primary_log:
-                    with open(path, "w", encoding="utf-8"):
-                        pass
+                    # Saat aplikasi running, RotatingFileHandler memegang handle file
+                    # dan posisi stream tetap di offset lama. Truncate lewat stream
+                    # handler agar posisi ikut di-reset ke 0; kalau tidak, log
+                    # berikutnya ditulis di offset lama dan file tidak benar-benar kosong.
+                    stream = getattr(_file_handler, "stream", None) if _file_handler is not None else None
+                    if stream is not None:
+                        try:
+                            stream.flush()
+                        except Exception:
+                            pass
+                        stream.seek(0)
+                        stream.truncate(0)
+                        try:
+                            stream.flush()
+                        except Exception:
+                            pass
+                    else:
+                        with open(path, "w", encoding="utf-8"):
+                            pass
                 else:
                     os.remove(path)
                     removed_backups += 1

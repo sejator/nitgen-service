@@ -44,10 +44,7 @@ PAGE_SIZE = 500
 class LogDB:
 	@staticmethod
 	def list_logs(start, end, pin, limit=PAGE_SIZE, ok_only=False, offset=0):
-		conn = None
-		try:
-			conn = DatabaseConnection.get_odbc_connection()
-			cur = conn.cursor()
+		with DatabaseConnection.odbc_cursor() as cur:
 			where = ["l.userid IS NOT NULL AND TRIM(l.userid) <> ''"]
 			params = []
 			if start:
@@ -101,9 +98,3 @@ class LogDB:
 					workcode=int(r[7] or 0),
 				))
 			return out
-		finally:
-			if conn is not None:
-				try:
-					conn.close()
-				except Exception:
-					pass

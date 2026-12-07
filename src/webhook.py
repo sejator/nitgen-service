@@ -523,11 +523,10 @@ def run_self_test() -> dict:
     """Uji cepat koneksi MDB/ODBC dan keterjangkauan URL webhook."""
     results = {"odbc": False, "webhooks": [], "webhook_mode": _webhook_mode()}
     try:
-        conn = DatabaseConnection.get_odbc_connection()
-        try:
-            conn.close()
-        except Exception:
-            pass
+        # Jet/ACE menolak 'SELECT 1' tanpa FROM, jadi validasi pakai tabel inti.
+        with DatabaseConnection.odbc_cursor() as cur:
+            cur.execute("SELECT TOP 1 logindex FROM NGAC_LOG")
+            cur.fetchone()
         results["odbc"] = True
     except Exception as exc:
         results["odbc_error"] = f"{type(exc).__name__}: {exc}"
