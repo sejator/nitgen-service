@@ -15,7 +15,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 import winreg
 
-from src.config import DATABASE_SQLITE, HEALTH_PORT, WEBHOOK_MODE
+from src.config import DATABASE_SQLITE, HEALTH_PORT, WEBHOOK_MODE, WEBHOOK_URLS
 from src.health import HealthMonitor
 from src.paths import APP_NAME, app_data_dir, resource_path
 from src.settings import ENV_FIELDS, export_env, import_env, read_env, write_env
@@ -602,6 +602,22 @@ class AppWindow(FingerTabMixin):
             logger.debug("gagal simpan UI_THEME", exc_info=True)
 
     def _build_dashboard(self, parent):
+        # Konten dibungkus Canvas + scrollbar agar tetap bisa digulir saat
+        # window pendek (panel watermark per-URL bisa terpotong).
+        outer_parent = parent
+        outer = ttk.Frame(parent, style="Bg.TFrame")
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
+        vscroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vscroll.pack(side="right", fill="y")
+        inner = ttk.Frame(canvas, style="Bg.TFrame")
+        canvas.create_window((0, 0), window=inner, anchor="nw", tags="dashinner")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig("dashinner", width=e.width))
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        _bind_mousewheel(canvas, self.root)
+        parent = inner
         sw = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 10))
         sw.pack(fill="x")
         status = ttk.Frame(sw, style="Card.TFrame", padding=(20, 16))
@@ -641,6 +657,19 @@ class AppWindow(FingerTabMixin):
         self._card(mid, "DEAD-LETTER", "dead", 3, 1)
         self._card(mid, "MODE WEBHOOK", "wh_mode", 3, 2)
 
+        # Panel watermark per URL webhook (dinamis mengikuti WEBHOOK_URLS).
+        wm_card = ttk.Frame(parent, style="Card.TFrame", padding=(16, 10))
+        wm_card.pack(fill="x", padx=4, pady=(6, 0))
+        ttk.Label(
+            wm_card, text="TERAKHIR WAKTU DIPROSES PER WEBHOOK URL",
+            style="CardLabel.TLabel",
+        ).pack(anchor="w")
+        self._wm_box = ttk.Frame(wm_card, style="Card.TFrame")
+        self._wm_box.pack(fill="x", pady=(6, 0))
+        self._wm_vars: dict[str, tk.StringVar] = {}
+        self._wm_build_urls = None
+        self._rebuild_watermark_rows()
+
         self._err = tk.StringVar(value="")
         # Holder tinggi-tetap: muncul/hilangnya banner error tidak menggeser
         # tinggi kartu maupun tombol aksi di bawahnya.
@@ -653,7 +682,8 @@ class AppWindow(FingerTabMixin):
             font=("Segoe UI", 9), padx=12, pady=6,
         )
 
-        bar = ttk.Frame(parent, style="Bg.TFrame", padding=(4, 12, 4, 6))
+        # Tombol aksi tetap di luar area scroll agar selalu terlihat.
+        bar = ttk.Frame(outer_parent, style="Bg.TFrame", padding=(4, 12, 4, 6))
         bar.pack(fill="x", side="bottom")
         ttk.Button(bar, text="Refresh", style="Primary.TButton",
                    command=self._refresh).pack(side="left")
@@ -1309,6 +1339,31 @@ class AppWindow(FingerTabMixin):
             except Exception:
                 pass
 
+    def _rebuild_watermark_rows(self):
+        """Bangun ulang baris watermark per URL sesuai WEBHOOK_URLS terbaru."""
+        if not hasattr(self, "_wm_box"):
+            return
+        urls = list(WEBHOOK_URLS)
+        if urls == getattr(self, "_wm_build_urls", None):
+            return
+        self._wm_build_urls = urls
+        for child in self._wm_box.winfo_children():
+            child.destroy()
+        self._wm_vars = {}
+        if not urls:
+            ttk.Label(self._wm_box, text="(tidak ada webhook URL terdaftar)",
+                      style="CardLabel.TLabel").pack(anchor="w")
+            return
+        for url in urls:
+            row = ttk.Frame(self._wm_box, style="Card.TFrame")
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=url, style="CardLabel.TLabel",
+                      anchor="w").pack(side="left")
+            var = tk.StringVar(value="-")
+            ttk.Label(row, textvariable=var, style="CardValue.TLabel",
+                      anchor="e").pack(side="right")
+            self._wm_vars[url] = var
+
     def _refresh(self):
         try:
             snap = HealthMonitor.snapshot()
@@ -1332,6 +1387,14 @@ class AppWindow(FingerTabMixin):
         v["last_poll"].set(_fmt_age(snap.get("last_poll_age_seconds")) + " lalu")
         v["last_row"].set(_fmt_age(snap.get("last_row_age_seconds")) + " lalu")
         v["last_processed"].set(TimestampManager.read_last_timestamp_text() or "-")
+        # Watermark per-URL (dinamis bila daftar URL berubah).
+        try:
+            self._rebuild_watermark_rows()
+            per = TimestampManager.read_per_url(list(WEBHOOK_URLS)) if WEBHOOK_URLS else {}
+            for url, var in getattr(self, "_wm_vars", {}).items():
+                var.set(str(per.get(url) or "-"))
+        except Exception:
+            logger.debug("refresh watermark per-URL gagal", exc_info=True)
         v["polls"].set(str(snap.get("total_polls", 0)))
         v["rows"].set(str(snap.get("total_rows_processed", 0)))
         v["duration"].set(str(snap.get("last_poll_duration_ms") or 0) + " ms")

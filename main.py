@@ -12,7 +12,7 @@ from logging.handlers import RotatingFileHandler
 
 from src.webhook import WebhookSender
 from src.database import DatabaseConnection
-from src.config import POLL_INTERVAL, RETRY_INTERVAL
+from src.config import POLL_INTERVAL, RETRY_INTERVAL, WEBHOOK_URLS
 from src.fingerprint_handler import FingerprintHandler
 from src.timestamp import TimestampManager
 from src.health import HealthMonitor
@@ -53,27 +53,38 @@ def acquire_single_instance() -> bool:
     global _single_instance_handle
     if os.name != "nt":
         return True
-    try:
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
-        kernel32.CreateMutexW.restype = ctypes.c_void_p
-        kernel32.GetLastError.argtypes = []
-        kernel32.GetLastError.restype = ctypes.c_ulong
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.GetLastError.argtypes = []
+    kernel32.GetLastError.restype = ctypes.c_ulong
 
-        ERROR_ALREADY_EXISTS = 183
-        handle = kernel32.CreateMutexW(None, True, MUTEX_NAME)
-        last_err = kernel32.GetLastError()
-        if not handle:
-            logger.warning(f"Gagal membuat mutex {MUTEX_NAME} (error={last_err})")
+    ERROR_ALREADY_EXISTS = 183
+    # Coba namespace Global (butuh admin); bila gagal, pakai Local agar
+    # autostart user-biasa tetap terdeteksi (mencegah tray ganda).
+    for name in (MUTEX_NAME, "Local\\NitgenServiceGateway_SingleInstance"):
+        try:
+            handle = kernel32.CreateMutexW(None, True, name)
+            last_err = kernel32.GetLastError()
+            if not handle:
+                logger.warning(f"Gagal membuat mutex {name} (error={last_err})")
+                continue
+            _single_instance_handle = handle
+            if last_err == ERROR_ALREADY_EXISTS:
+                logger.warning(f"Instance lain sudah berjalan (mutex={name})")
+                try:
+                    kernel32.ReleaseMutex(handle)
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+                _single_instance_handle = None
+                return False
             return True
-        _single_instance_handle = handle
-        if last_err == ERROR_ALREADY_EXISTS:
-            logger.warning(f"Instance lain sudah berjalan (mutex={MUTEX_NAME})")
-            return False
-        return True
-    except Exception:
-        logger.exception("Gagal memeriksa single-instance mutex")
-        return True
+        except Exception:
+            logger.exception(f"Gagal memeriksa single-instance mutex {name}")
+    # Semua cara gagal: izinkan jalan agar aplikasi tidak mati total.
+    logger.warning("Single-instance tidak dapat diverifikasi; melanjutkan.")
+    return True
 
 
 def _release_single_instance() -> None:
@@ -219,11 +230,28 @@ def retry_send_webhook():
         stop_event.wait(RETRY_INTERVAL)
 
 
+def _resolve_poll_watermark():
+    """Batas bawah query MDB: watermark paling tertinggal antar URL.
+
+    Data yang belum sampai ke URL lambat tetap diambil ulang; URL yang sudah
+    maju dilewati di _dispatch_payload sehingga tidak dobel.
+    """
+    urls = list(WEBHOOK_URLS)
+    if urls:
+        raw = TimestampManager.read_min_watermark(urls)
+        if raw:
+            try:
+                return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                logger.warning(f"Watermark per-URL tidak valid: {raw!r}")
+    return TimestampManager.read_last_timestamp()
+
+
 def read_mdb_file():
     while not stop_event.is_set():
         HealthMonitor.poll_started()
         try:
-            last_timestamp = TimestampManager.read_last_timestamp()
+            last_timestamp = _resolve_poll_watermark()
             result = FingerprintHandler.find_pooling(last_timestamp)
             HealthMonitor.poll_completed(
                 status=result.status,

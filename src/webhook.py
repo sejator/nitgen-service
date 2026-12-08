@@ -190,6 +190,7 @@ class WebhookSender:
             logindex,
             notify_title="RESEND MANUAL NITGEN",
             notify_dedup="attendance_resend",
+            force=True,
         )
 
     @staticmethod
@@ -607,12 +608,27 @@ def _webhook_mode() -> str:
     return mode if mode in ("all", "failover") else "all"
 
 
+def _payload_event_time(payload):
+    try:
+        data = json.loads(payload)
+        wt = data.get("waktu")
+        return str(wt) if wt else None
+    except Exception:
+        return None
+
+
 def _dispatch_payload(payload, signature, trace_id=None, logindex=None,
-                      notify_title=None, notify_dedup=None) -> bool:
-    """Kirim payload ke webhook sesuai WEBHOOK_MODE.
+                      notify_title=None, notify_dedup=None, force=False) -> bool:
+    """Kirim payload ke webhook sesuai WEBHOOK_MODE dengan watermark per-URL.
 
     mode=all      : kirim ke semua URL (perilaku lama).
     mode=failover : coba URL berurutan; berhenti di URL pertama yang sukses.
+
+    Tiap URL punya watermark sendiri: URL yang sudah menerima event ini
+    (watermark >= waktu event) dilewati agar tidak dobel ke URL yang sama.
+
+    force=True  : abaikan cek watermark (kirim ulang manual dari tab Query).
+                  Watermark TIDAK diperbarui agar posisi poller tidak mundur.
     """
     mode = _webhook_mode()
     urls = list(WEBHOOK_URLS)
@@ -626,8 +642,16 @@ def _dispatch_payload(payload, signature, trace_id=None, logindex=None,
         )
         return False
 
+    event_time = _payload_event_time(payload)
+    watermarks = TimestampManager.read_per_url(urls)
+
     all_ok = True
     for url in urls:
+        if not force and event_time:
+            wm = watermarks.get(url)
+            if wm and str(wm) >= event_time:
+                logger.debug(f"[trace={trace_id}] Lewati {url}: watermark {wm} >= {event_time}")
+                continue
         idem_key = build_idempotency_key(payload, webhook_url=url, logindex=logindex)
         headers = _build_headers(signature, trace_id, idempotency_key=idem_key)
         try:
@@ -635,6 +659,8 @@ def _dispatch_payload(payload, signature, trace_id=None, logindex=None,
             response.raise_for_status()
             HealthMonitor.record_sent(True)
             logger.info(f"Data berhasil dikirim ke {url}")
+            if event_time and not force:
+                TimestampManager.write_per_url(url, event_time)
             if notify_title:
                 WebhookSender.send_notification(
                     "attendance",

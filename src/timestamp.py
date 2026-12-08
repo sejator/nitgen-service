@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import datetime
 import logging
@@ -24,6 +25,50 @@ def _candidate_timestamp_files() -> list[str]:
 
 class TimestampManager:
     TIMESTAMP_FILE = os.path.join(app_data_dir(), "timestamp.txt")
+    TIMESTAMPS_JSON = os.path.join(app_data_dir(), "timestamps.json")
+
+    @staticmethod
+    def _read_json() -> dict:
+        try:
+            if os.path.exists(TimestampManager.TIMESTAMPS_JSON):
+                with open(TimestampManager.TIMESTAMPS_JSON, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.error(f"Gagal membaca {TimestampManager.TIMESTAMPS_JSON}: {e}")
+        return {}
+
+    @staticmethod
+    def _write_json(data: dict):
+        try:
+            os.makedirs(os.path.dirname(TimestampManager.TIMESTAMPS_JSON), exist_ok=True)
+            with open(TimestampManager.TIMESTAMPS_JSON, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+        except Exception as e:
+            logger.error(f"Gagal menulis {TimestampManager.TIMESTAMPS_JSON}: {e}")
+
+    @staticmethod
+    def read_per_url(urls: list[str]) -> dict:
+        """Watermark terakhir per URL. URL baru mewarisi watermark paling
+        tertinggal agar tidak ada data terlewat; URL tercatat pakai miliknya."""
+        data = TimestampManager._read_json()
+        legacy = TimestampManager.read_last_timestamp_text()
+        candidates = [v for v in data.values() if v]
+        if legacy:
+            candidates.append(legacy)
+        fallback = min(candidates) if candidates else None
+        return {u: (data.get(u) or fallback) for u in urls}
+
+    @staticmethod
+    def write_per_url(url: str, timestamp: str):
+        data = TimestampManager._read_json()
+        data[url] = str(timestamp)
+        TimestampManager._write_json(data)
+
+    @staticmethod
+    def read_min_watermark(urls: list[str]):
+        vals = [v for v in TimestampManager.read_per_url(urls).values() if v]
+        return min(vals) if vals else None
 
     @staticmethod
     def get_timestamp_file_path() -> str:

@@ -58,7 +58,9 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExeName}"" --hidden"; Flags: uninsdeletevalue; Tasks: startupicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Parameters: "--hidden"; Description: "Jalankan {#AppName} sekarang"; Flags: nowait postinstall skipifsilent
+; Hanya jalankan saat install BARU (bukan upgrade dari app yang berjalan).
+; Saat upgrade, CurStepChanged sudah me-restart app lama -> cegah tray ganda.
+Filename: "{app}\{#AppExeName}"; Parameters: "--hidden"; Description: "Jalankan {#AppName} sekarang"; Flags: nowait postinstall skipifsilent; Check: ShouldAutoRun
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c taskkill /F /IM {#AppExeName}"; Flags: runhidden; RunOnceId: "stopapp"
@@ -116,6 +118,13 @@ begin
   Result := True;
 end;
 
+function ShouldAutoRun(): Boolean;
+begin
+  // Start otomatis hanya bila app lama TIDAK berjalan (install baru).
+  // Saat upgrade, CurStepChanged yang me-restart -> cegah tray ganda.
+  Result := not AppWasRunning;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   i: Integer;
@@ -155,8 +164,15 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  i: Integer;
 begin
   if (CurStep = ssPostInstall) and AppWasRunning then begin
+    // Pastikan tidak ada sisa proses sebelum start (hindari tray ganda).
+    for i := 1 to 3 do begin
+      if not IsAppRunning() then
+        break;
+      KillApp();
+    end;
     Log('Aplikasi sebelumnya berjalan; menjalankan ulang versi baru (--hidden).');
     Exec(ExpandConstant('{app}\{#AppExeName}'), '--hidden', ExpandConstant('{app}'),
       SW_HIDE, ewNoWait, ResultCode);
