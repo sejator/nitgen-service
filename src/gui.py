@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -997,21 +998,78 @@ class AppWindow(FingerTabMixin):
         self._retry_ids(ids, source="db")
 
     def _retry_all(self):
-        ids = [int(i) for i in self._db_tree.get_children() if str(i).isdigit()]
-        if not ids:
-            messagebox.showinfo("Kirim Ulang", "Tidak ada baris pada tabel.")
+        if getattr(self, "_resend_running", False):
+            messagebox.showinfo("Kirim Ulang", "Proses kirim ulang sedang berjalan.")
             return
-        if not messagebox.askyesno("Kirim Ulang", f"Kirim ulang {len(ids)} baris?"):
+        try:
+            conn = sqlite3.connect(DATABASE_SQLITE, timeout=5)
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM logs")
+            total = int(cur.fetchone()[0])
+            conn.close()
+        except Exception as e:
+            messagebox.showerror("Kirim Ulang", "Gagal membaca DB: " + str(e))
             return
-        self._retry_ids(ids, source="db")
+        if total <= 0:
+            messagebox.showinfo("Kirim Ulang", "Tidak ada data pending di antrean.")
+            return
+        if not messagebox.askyesno(
+            "Kirim Ulang",
+            f"Kirim ulang SEMUA {total} baris antrean?\n\n"
+            "Proses berjalan di latar belakang dengan jeda agar tidak membebani server tujuan.",
+        ):
+            return
+        self._resend_running = True
+        self._db_info.set(f"Mengirim ulang semua {total} baris...")
+
+        def progress(done_n, total_n, stats):
+            try:
+                msg = (
+                    f"Mengirim ulang {done_n}/{total_n} "
+                    f"(ok {stats['ok']}, gagal {stats['fail']}, skip {stats['skipped']})..."
+                )
+                self.root.after(0, lambda m=msg: self._db_info.set(m))
+            except Exception:
+                pass
+
+        def worker():
+            try:
+                stats = WebhookSender.resend_all_pending(progress_cb=progress)
+            except Exception:
+                logger.exception("resend_all_pending gagal")
+                stats = {"ok": 0, "fail": 0, "skipped": 0, "total": 0}
+
+            def done():
+                self._resend_running = False
+                messagebox.showinfo(
+                    "Kirim Ulang",
+                    f"Selesai. Total: {stats['total']}, Berhasil: {stats['ok']}, "
+                    f"Gagal: {stats['fail']}, Duplikat dilewati: {stats['skipped']}.",
+                )
+                try:
+                    self._load_db()
+                except Exception:
+                    pass
+
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="db-resend-all").start()
 
     def _retry_ids(self, ids, source="db"):
+        if getattr(self, "_resend_running", False):
+            messagebox.showinfo("Kirim Ulang", "Proses kirim ulang sedang berjalan.")
+            return
         info_var = self._q_info if source == "query" else self._db_info
-        info_var.set(f"Mengirim ulang {len(ids)} baris...")
+        total = len(ids)
+        info_var.set(f"Mengirim ulang {total} baris...")
+        self._resend_running = True
 
         def worker():
             ok = fail = 0
-            for log_id in ids:
+            for idx, log_id in enumerate(ids, 1):
                 try:
                     if WebhookSender.resend_by_id(log_id):
                         ok += 1
@@ -1020,8 +1078,16 @@ class AppWindow(FingerTabMixin):
                 except Exception:
                     logger.exception("resend id=%s gagal", log_id)
                     fail += 1
+                if idx % 5 == 0 or idx == total:
+                    try:
+                        msg = f"Mengirim ulang {idx}/{total} (ok {ok}, gagal {fail})..."
+                        self.root.after(0, lambda m=msg: info_var.set(m))
+                    except Exception:
+                        pass
+                time.sleep(0.2)
 
             def done():
+                self._resend_running = False
                 messagebox.showinfo(
                     "Kirim Ulang",
                     f"Selesai. Berhasil: {ok}, Gagal: {fail}.",
@@ -1044,10 +1110,99 @@ class AppWindow(FingerTabMixin):
         threading.Thread(target=worker, daemon=True, name="db-resend").start()
 
     def _open_db_file(self):
+        """Tampilkan isi database SQLite (tabel logs) di dalam aplikasi."""
+        if not os.path.exists(DATABASE_SQLITE):
+            messagebox.showinfo("Buka File DB", "File database belum ada: " + DATABASE_SQLITE)
+            return
         try:
-            os.startfile(DATABASE_SQLITE)  # type: ignore[attr-defined]
-        except Exception:
-            self._open_folder()
+            conn = sqlite3.connect(DATABASE_SQLITE, timeout=5)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, pin, event_time, timestamp, retry_count, "
+                "next_attempt_at, webhook_url FROM logs ORDER BY id DESC LIMIT 1000"
+            )
+            rows = cur.fetchall()
+            cur.execute("SELECT COUNT(*) FROM logs")
+            total = int(cur.fetchone()[0])
+            conn.close()
+        except Exception as e:
+            messagebox.showerror("Buka File DB", "Gagal membaca DB: " + str(e))
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Database - Antrean Logs")
+        win.geometry("1100x600")
+        win.transient(self.root)
+
+        ttk.Label(
+            win,
+            text=f"{DATABASE_SQLITE}  |  Total: {total} baris  |  Menampilkan {len(rows)} terbaru",
+        ).pack(anchor="w", padx=10, pady=(8, 0))
+
+        frame = ttk.Frame(win)
+        frame.pack(fill="both", expand=True, padx=10, pady=8)
+        cols = (
+            ("id", "ID", 60), ("pin", "PIN", 90),
+            ("event", "Event Time", 140), ("ts", "Diterima", 140),
+            ("retry", "Retry", 50), ("next", "Next Attempt", 140),
+            ("url", "Webhook URL", 320),
+        )
+        tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings", height=20)
+        for c, t, w in cols:
+            tree.heading(c, text=t)
+            tree.column(c, width=w, anchor="w")
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        payload_cache = {}
+        for r in rows:
+            vals = [(x if x not in (None, "") else "-") for x in r]
+            tree.insert("", "end", iid=str(r[0]), values=vals)
+
+        def _show_detail(_event=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            log_id = int(sel[0])
+            payload = payload_cache.get(log_id)
+            if payload is None:
+                c2 = None
+                try:
+                    c2 = sqlite3.connect(DATABASE_SQLITE, timeout=5)
+                    cc = c2.cursor()
+                    cc.execute("SELECT payload FROM logs WHERE id = ?", (log_id,))
+                    row = cc.fetchone()
+                    payload = row[0] if row else "(baris tidak ditemukan)"
+                except Exception as exc:
+                    payload = f"(gagal memuat payload: {exc})"
+                finally:
+                    if c2 is not None:
+                        try:
+                            c2.close()
+                        except Exception:
+                            pass
+                payload_cache[log_id] = payload
+            dwin = tk.Toplevel(win)
+            dwin.title(f"Payload ID {log_id}")
+            dwin.geometry("800x500")
+            dwin.transient(win)
+            txt = scrolledtext.ScrolledText(dwin, wrap="none", font=("Consolas", 9))
+            txt.pack(fill="both", expand=True, padx=10, pady=10)
+            txt.insert("1.0", str(payload))
+            txt.configure(state="disabled")
+            ttk.Button(dwin, text="Tutup", command=dwin.destroy).pack(pady=(0, 10))
+
+        tree.bind("<Double-1>", _show_detail)
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=10, pady=(0, 8))
+        ttk.Button(btns, text="Tutup", command=win.destroy).pack(side="right")
 
     def _build_query(self, parent):
         self._q_rows = {}

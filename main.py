@@ -94,8 +94,37 @@ def _release_single_instance() -> None:
         logger.debug("Gagal melepas single-instance mutex", exc_info=True)
 
 
+def _make_file_handler(primary_log: str) -> RotatingFileHandler:
+    """Buat RotatingFileHandler baru dengan fallback ke direktori lokal."""
+    try:
+        return RotatingFileHandler(
+            primary_log,
+            maxBytes=ERROR_MAX_BYTES,
+            backupCount=ERROR_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+    except OSError:
+        fallback_dir = os.path.join(
+            os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), APP_SLUG
+        )
+        os.makedirs(fallback_dir, exist_ok=True)
+        return RotatingFileHandler(
+            os.path.join(fallback_dir, "error.log"),
+            maxBytes=ERROR_MAX_BYTES,
+            backupCount=ERROR_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+
+
 def clear_error_logs() -> tuple[bool, str]:
-    """Kosongkan error.log dan hapus file rotasi error.log.* secara aman."""
+    """Kosongkan error.log dan hapus file rotasi error.log.* secara aman.
+
+    Saat aplikasi berjalan, RotatingFileHandler memegang handle file sehingga
+    truncate langsung ke file bisa gagal (terkunci di Windows) atau tidak
+    berefek karena stream dibuka mode append. Pendekatan yang benar:
+    tutup handler -> hapus file -> buat handler baru.
+    """
+    global _file_handler
     targets: list[str] = []
     primary_log = _file_handler.baseFilename if _file_handler is not None else LOG_FILE
     if primary_log:
@@ -108,56 +137,69 @@ def clear_error_logs() -> tuple[bool, str]:
                     targets.append(os.path.join(log_dir, name))
 
     root_logger = logging.getLogger()
-    handlers_to_lock = [h for h in root_logger.handlers if isinstance(h, logging.Handler)]
-    if _file_handler is not None and _file_handler not in handlers_to_lock:
-        handlers_to_lock.append(_file_handler)
-
     removed_backups = 0
     errors: list[str] = []
 
-    logging._acquireLock()
-    for h in handlers_to_lock:
-        try:
-            h.acquire()
-        except Exception:
-            pass
+    _log_lock = getattr(logging, "_lock", None)
+    if _log_lock is not None:
+        _log_lock.acquire()
     try:
+        # 1) Tutup semua FileHandler agar file tidak terkunci di Windows.
+        file_handlers = [
+            h for h in list(root_logger.handlers) if isinstance(h, logging.FileHandler)
+        ]
+        if _file_handler is not None and _file_handler not in file_handlers:
+            file_handlers.append(_file_handler)
+        for h in file_handlers:
+            try:
+                h.acquire()
+                try:
+                    try:
+                        h.flush()
+                    except Exception:
+                        pass
+                    h.close()
+                finally:
+                    try:
+                        h.release()
+                    except Exception:
+                        pass
+            except Exception:
+                logger.debug("gagal menutup handler saat clear log", exc_info=True)
+
+        # 2) Hapus file utama + file rotasi.
         for path in targets:
             if not os.path.exists(path):
                 continue
             try:
-                if path == primary_log:
-                    # Saat aplikasi running, RotatingFileHandler memegang handle file
-                    # dan posisi stream tetap di offset lama. Truncate lewat stream
-                    # handler agar posisi ikut di-reset ke 0; kalau tidak, log
-                    # berikutnya ditulis di offset lama dan file tidak benar-benar kosong.
-                    stream = getattr(_file_handler, "stream", None) if _file_handler is not None else None
-                    if stream is not None:
-                        try:
-                            stream.flush()
-                        except Exception:
-                            pass
-                        stream.seek(0)
-                        stream.truncate(0)
-                        try:
-                            stream.flush()
-                        except Exception:
-                            pass
-                    else:
-                        with open(path, "w", encoding="utf-8"):
-                            pass
-                else:
-                    os.remove(path)
+                os.remove(path)
+                if path != primary_log:
                     removed_backups += 1
             except OSError as exc:
                 errors.append(f"{os.path.basename(path)}: {exc}")
-    finally:
-        for h in reversed(handlers_to_lock):
+
+        # 3) Buat handler baru (file error.log kosong).
+        new_handler = None
+        if primary_log:
             try:
-                h.release()
-            except Exception:
-                pass
-        logging._releaseLock()
+                new_handler = _make_file_handler(primary_log)
+                new_handler.setFormatter(logging.Formatter(LOG_FORMAT))
+                new_handler.setLevel(LOG_LEVEL)
+            except Exception as exc:
+                errors.append(f"gagal membuat handler baru: {exc}")
+
+        # 4) Ganti handler di root logger.
+        if new_handler is not None:
+            for h in list(root_logger.handlers):
+                if isinstance(h, logging.FileHandler):
+                    root_logger.removeHandler(h)
+            root_logger.addHandler(new_handler)
+            _file_handler = new_handler
+        else:
+            _file_handler = None
+    finally:
+        if _log_lock is not None:
+            _log_lock.release()
 
     if errors:
         return False, "; ".join(errors)

@@ -38,6 +38,9 @@ logger = logging.getLogger(__name__)
 _CATEGORY_FLAGS = {"restart": NOTIFY_RESTART, "attendance": NOTIFY_ATTENDANCE, "webhook_error": NOTIFY_WEBHOOK_ERROR}
 _SPAM_LOCK = threading.Lock()
 _SPAM_STATE = {}
+# Lock global agar proses kirim ulang (manual/GUI) dan retry background
+# tidak mengirim baris yang sama secara bersamaan (penyebab data dobel).
+_RESEND_LOCK = threading.RLock()
 
 def _should_send_notification(category: str, dedup_key: str | None = None, cooldown_sec: int | None = None) -> tuple[bool, int]:
     if not _CATEGORY_FLAGS.get(category, False):
@@ -228,6 +231,111 @@ class WebhookSender:
             logger.error(f"Error menyimpan data gagal ke SQLite: {e}")
 
     @staticmethod
+    def is_idempotency_key_pending(idempotency_key: str) -> bool:
+        """Cek apakah idempotency_key sudah ada di antrean SQLite dengan status pending."""
+        conn = None
+        try:
+            conn = DatabaseConnection.get_sqlite_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id FROM logs WHERE idempotency_key = ? AND retry_count < ? LIMIT 1",
+                (idempotency_key, int(MAX_RETRY)),
+            )
+            return cur.fetchone() is not None
+        except Exception as e:
+            logger.debug(f"is_idempotency_key_pending cek gagal: {e}")
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def get_all_pending_logs() -> list:
+        """Ambil SEMUA log antrean (pending + dead-letter) untuk kirim ulang semua."""
+        conn = None
+        try:
+            conn = DatabaseConnection.get_sqlite_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, payload, signature, webhook_url, retry_count, trace_id, idempotency_key "
+                "FROM logs ORDER BY id ASC"
+            )
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        except Exception as e:
+            logger.error(f"get_all_pending_logs error: {e}")
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def resend_all_pending(
+        batch_size: int = 100,
+        per_item_delay: float = 0.2,
+        progress_cb=None,
+    ) -> dict:
+        """Kirim ulang SEMUA log antrean yang pending (tanpa batas 500).
+
+        Return dict statistik {ok, fail, skipped, total}.
+        Setiap item diberi jeda singkat dan tiap batch jeda lebih agar
+        tidak membebani server tujuan.
+        """
+        stats = {"ok": 0, "fail": 0, "skipped": 0, "total": 0}
+        logs = WebhookSender.get_all_pending_logs()
+        stats["total"] = len(logs)
+        if not logs:
+            return stats
+        # Urutkan id DESC: duplikat (id lebih besar) dihapus lebih dulu
+        # sebelum baris kanonik (id lebih kecil) dikirim.
+        logs = sorted(logs, key=lambda x: -int(x.get("id") or 0))
+        for i, item in enumerate(logs):
+            log_id = int(item["id"])
+            try:
+                ok = WebhookSender.resend_by_id(log_id)
+            except Exception as e:
+                logger.exception(f"resend_all_pending id={log_id} error: {e}")
+                ok = False
+            if ok:
+                stats["ok"] += 1
+            else:
+                # Bedakan gagal (baris masih ada) vs dilewati (baris dihapus = duplikat).
+                still = True
+                conn = None
+                try:
+                    conn = DatabaseConnection.get_sqlite_connection()
+                    c2 = conn.cursor()
+                    c2.execute("SELECT 1 FROM logs WHERE id = ?", (log_id,))
+                    still = c2.fetchone() is not None
+                except Exception:
+                    still = True
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                if still:
+                    stats["fail"] += 1
+                else:
+                    stats["skipped"] += 1
+            if progress_cb is not None:
+                try:
+                    progress_cb(i + 1, stats["total"], dict(stats))
+                except Exception:
+                    pass
+            if per_item_delay > 0:
+                time.sleep(per_item_delay)
+            if (i + 1) % batch_size == 0 and (i + 1) < stats["total"]:
+                time.sleep(0.5)
+        return stats
+
     def resend_by_id(log_id: int) -> bool:
         """Kirim ulang satu log antrean berdasarkan id.
 
@@ -248,14 +356,38 @@ class WebhookSender:
                 return False
             payload, signature, webhook_url, trace_id, retry_count, idempotency_key = row
             idem_key = idempotency_key or build_idempotency_key(payload, webhook_url=webhook_url)
+            # Dedup anti-deadlock: bila ada baris pending lain dengan idempotency_key
+            # sama dan id LEBIH KECIL, baris ini adalah duplikat -> hapus tanpa kirim.
+            # Baris kanonik (id terkecil) tetap diproses sehingga selalu ada yang
+            # terkirim (sebelumnya saling-skip sehingga tak pernah terkirim).
+            cur.execute(
+                "SELECT id FROM logs WHERE idempotency_key = ? AND id < ? LIMIT 1",
+                (idem_key, log_id),
+            )
+            dup = cur.fetchone()
+            if dup is not None:
+                cur.execute("DELETE FROM logs WHERE id = ?", (log_id,))
+                conn.commit()
+                logger.info(
+                    f"Resend id={log_id} dilewati (duplikat; baris kanonik id={dup[0]})."
+                )
+                return False
             headers = _build_headers(signature, trace_id, idempotency_key=idem_key)
             try:
-                response = requests.post(
-                    webhook_url, data=payload, headers=headers, timeout=30
-                )
-                response.raise_for_status()
-                HealthMonitor.record_retry_sent()
+                # Serialisasi pengiriman agar tidak balapan dengan retry background.
+                with _RESEND_LOCK:
+                    response = requests.post(
+                        webhook_url, data=payload, headers=headers, timeout=30
+                    )
+                    response.raise_for_status()
+                    HealthMonitor.record_retry_sent()
                 cur.execute("DELETE FROM logs WHERE id = ?", (log_id,))
+                # Bersihkan SEMUA sisa duplikat idempotency_key (pending maupun
+                # dead-letter) agar tidak terkirim ulang/dobel.
+                cur.execute(
+                    "DELETE FROM logs WHERE idempotency_key = ?",
+                    (idem_key,),
+                )
                 conn.commit()
                 logger.info(f"Resend id={log_id} OK ke {webhook_url}")
                 return True
@@ -321,18 +453,28 @@ class WebhookSender:
                 idem_key = idempotency_key or build_idempotency_key(payload, webhook_url=webhook_url)
                 headers = _build_headers(signature, trace_id, idempotency_key=idem_key)
                 try:
-                    response = requests.post(
-                        webhook_url,
-                        data=payload,
-                        headers=headers,
-                        timeout=30,
-                    )
-                    response.raise_for_status()
-                    HealthMonitor.record_retry_sent()
+                    # Cek ulang: baris bisa saja sudah dihapus proses resend manual.
+                    cursor.execute("SELECT 1 FROM logs WHERE id = ?", (id,))
+                    if cursor.fetchone() is None:
+                        continue
+                    # Serialisasi agar tidak balapan dengan resend manual (dobel kirim).
+                    with _RESEND_LOCK:
+                        response = requests.post(
+                            webhook_url,
+                            data=payload,
+                            headers=headers,
+                            timeout=30,
+                        )
+                        response.raise_for_status()
+                        HealthMonitor.record_retry_sent()
                     logger.info(f"Data berhasil dikirim ulang ke {webhook_url}")
 
                     # Jika pengiriman berhasil, hapus dari tabel logs
                     cursor.execute("DELETE FROM logs WHERE id = ?", (id,))
+                    cursor.execute(
+                        "DELETE FROM logs WHERE idempotency_key = ?",
+                        (idem_key,),
+                    )
                     conn.commit()
 
                     WebhookSender.send_notification(
